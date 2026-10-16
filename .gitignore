@@ -7,7 +7,7 @@ edition.json
 youtube.json
 viditor.local.json
 AGENTS.local.md
-youtube_token.json
+youtube_token*.json
 youtube_uploaded.json
 client_secret*.json
 oauth_client*.json
