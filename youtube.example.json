@@ -1,0 +1,11 @@
+{
+  "title": "My video (edited)",
+  "description": "A short description of what this video covers.\n\nChapters:\n{chapters}",
+  "tags": [
+    "walkthrough"
+  ],
+  "category_id": "28",
+  "privacy": "private",
+  "made_for_kids": false,
+  "default_language": "en"
+}

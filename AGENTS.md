@@ -1,0 +1,148 @@
+# viditor — agent notes
+
+Working notes for AI/human collaborators. `README.md` is the user-facing doc;
+this file covers internals, conventions, and the sharp edges that cost time to
+learn. Machine-specific facts (paths, accounts, the current video) live in
+`AGENTS.local.md` if present — that file is git-ignored.
+
+## Shape of the project
+
+A code-first video editing pipeline. An edit is a JSON "edit decision list"
+(`edition.json`); scripts turn it into an OpenShot project, a rendered mp4,
+chapter metadata, and a YouTube upload. No GUI editing is required.
+
+```
+edition.example.json ──▶ build_openshot.py ──▶ <stem>.edition.osp
+  (copy → edition.json)                      ├─ <stem>.edition.chapters.txt
+                                             ├─ <stem>.edition.chapters.ffmeta
+                                             └─ <stem>.edition.edl   (--edl)
+mkvprobe.py ─ provides source metadata ─▶ render.py ─▶ <stem>.edition.mp4
+                                     └──▶ upload_youtube.py ─▶ YouTube
+```
+
+| File | Role |
+|------|------|
+| `edition.example.json` | Template edit list (copied to the git-ignored `edition.json`) |
+| `mkvprobe.py` | Dependency-free MKV/EBML metadata reader (`probe(path)`) |
+| `build_openshot.py` | Builds the `.osp` + chapter files; owns shared `load_plan()` |
+| `render.py` | Renders the cut mp4 with ffmpeg; embeds chapters |
+| `upload_youtube.py` | Uploads via YouTube Data API v3 |
+| `youtube_auth.py` | One-time OAuth consent → `youtube_token.json` |
+| `youtube.example.json` | Upload metadata template (copied to `youtube.json`) |
+| `tests/test_viditor.py` | stdlib `unittest` suite |
+
+Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
+`youtube_token.json`, `youtube_uploaded.json`.
+
+## Conventions
+
+- **Standard library only.** Do not add third-party Python dependencies; the
+  scripts must run on a bare interpreter.
+- Anything machine- or user-specific is git-ignored and read from a local file,
+  never hard-coded: `edition.json`, `youtube.json`, `viditor.local.json`.
+- Scripts compute their own `BASE_DIR` and write there, so they run from
+  anywhere.
+- Keep `build_openshot.load_plan()` as the single source of truth for source
+  metadata + segments; other scripts import it rather than re-probing.
+- Match the existing `%`-style string formatting.
+- Line endings are pinned to LF via `.gitattributes` (`* text=auto eol=lf`) —
+  scripts have shebangs and may run on Linux.
+
+## The edit model
+
+Each `sections[]` entry spans from its `mark` to the next entry's `mark` (the
+last to the end of the source). `keep:false` removes it. `label` → internal
+chapters; `chapter` (optional) → YouTube chapter names.
+
+## OpenShot `.osp` format (the sharp edges)
+
+OpenShot 2.x loads a project by calling libopenshot `Timeline.SetJson(<whole
+project dict>)`. If anything is malformed it logs, in the app log:
+
+```
+Error applying JSON to timeline object in libopenshot: JSON is invalid (missing keys or invalid data types).
+```
+
+…and the timeline ends up **empty**. So clips must be complete and correctly
+typed:
+
+- `position` / `start` / `end` / `duration` are **seconds** (floats).
+- Keyframe `X` coordinates are **frames**.
+- `has_video` / `has_audio` are **keyframe objects, not booleans**, e.g.
+  `{"Points":[{"co":{"X":1.0,"Y":-1.0},"interpolation":2}]}` — where
+  **`Y:-1.0` enables** the stream (`0.0` disables).
+- Every transform property should be present: `alpha, anchor, channel_filter,
+  channel_mapping, crop_{height,width,x,y}, display, duration, effects, end,
+  file_id, gravity, id, layer, location_x, location_y, mixing,
+  perspective_c1_x..c4_y, position, reader, rotation, scale, scale_x, scale_y,
+  shear_x, shear_y, start, time, title, volume, wave_color, waveform`.
+- The reader (`files[]` entry) carries `type: "FFmpegReader"`, `path`, `fps
+  {num,den}`, `width/height`, `duration`, `video_length` (**a string**),
+  `has_video/has_audio`, audio fields, and (added by the app) `id`,
+  `media_type`.
+- Project level: `fps {num,den}`, `width/height`, `sample_rate`, `channels`,
+  `channel_layout`, `profile` (a label such as `HD 1080p 23.98 fps`), `layers`,
+  `markers {id,position,icon}` (icons: `blue|green|purple|red|yellow`).
+
+The most reliable way to learn the exact shape is to read a real project file
+that OpenShot itself wrote — on Windows/Unix these live in
+`~/.openshot_qt/recovery/*.osp`. Do not hand-guess the JSON.
+
+## Headless validation (no window)
+
+```sh
+QT_QPA_PLATFORM=offscreen openshot-qt "<file>.osp"
+```
+
+Then inspect `~/.openshot_qt/openshot-qt.log` for `Loaded project …` and the
+absence of the error above, and kill the process after ~45 s. Opening a project
+also creates `<project>_assets/`. `openshot-qt <file>.osp` auto-loads a project;
+passing a media file auto-imports it. `openshot-qt-cli` is the same GUI app —
+there is no CLI render.
+
+## EDL import caveat
+
+OpenShot's CMX3600 EDL importer places clips itself, but interprets timecodes
+with the **current project's fps**, so the project profile must match the source
+fps first. The generated `.edl` emits a `V` **and** an `A` event per cut because
+that pair is what preserves audio on import.
+
+## ffmpeg / rendering
+
+- `render.py` builds one `filter_complex`: per kept range
+  `[0:v]trim,setpts` + `[0:a]atrim,asetpts`, then `concat`, then `libx264` +
+  AAC, `+faststart`, and `-map_metadata/-map_chapters 1` from the `.ffmeta`.
+- ffmpeg discovery order: `--ffmpeg`, `VIDITOR_FFMPEG`/`FFMPEG`, `PATH`,
+  `viditor.local.json`, `imageio-ffmpeg`.
+- `--limit SECONDS` gives a fast preview; `--preset ultrafast` for draft speed.
+
+## YouTube upload
+
+- Auth uses a **dedicated OAuth Desktop client** — gcloud's shared client is
+  blocked for YouTube scopes ("This app is blocked"), and the broad
+  `auth/youtube` scope is on gcloud's deprecated list.
+- The client's registered redirect is `http://localhost`, so the loopback flow
+  uses `localhost:PORT/`. `prompt=select_account consent` forces an account
+  picker; `openid`+`email` are requested so the token records the account.
+- Resumable upload: chunks must be a multiple of 256 KiB; a `308` means "send
+  the next chunk". `urllib` must not auto-follow redirects here.
+- YouTube requires every chapter to be **≥ 10 s** and the first at `0:00`;
+  shorter sections are folded. A non-verified channel accepts >15-minute uploads
+  and then removes them.
+
+## Tests & verification
+
+```sh
+python tests/test_viditor.py
+python build_openshot.py --dry-run     # keep/cut plan
+python render.py --dry-run             # exact ffmpeg command
+python render.py --limit 12 --preset ultrafast --out _preview.mp4
+ffprobe -v error -show_chapters -show_entries format=duration -of default=noprint_wrappers=1 _preview.mp4
+python upload_youtube.py --dry-run     # metadata + chapters
+python upload_youtube.py --check       # account + channel
+```
+
+## Machine-specific facts
+
+See `AGENTS.local.md` (git-ignored) for this machine's paths, accounts, and the
+current project's source video and YouTube channel.

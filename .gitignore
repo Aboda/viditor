@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+
+# Local instance config and secrets (never commit these)
+edition.json
+youtube.json
+viditor.local.json
+AGENTS.local.md
+youtube_token.json
+youtube_uploaded.json
+client_secret*.json
+oauth_client*.json
+
+# Generated output
+*.edition.osp
+*.edition.edl
+*.edition.mp4
+*.edition.chapters.txt
+*.edition.chapters.ffmeta
+*_assets/
+*.mp4

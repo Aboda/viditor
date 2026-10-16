@@ -1,0 +1,2 @@
+# Normalize line endings so scripts with shebangs run on any platform.
+* text=auto eol=lf

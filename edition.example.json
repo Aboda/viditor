@@ -1,0 +1,38 @@
+{
+  "title": "My edit",
+  "source": "input.mkv",
+  "output": "output.edition.osp",
+  "notes": [
+    "Copy this file to edition.json and edit it.",
+    "Each section runs from its 'mark' until the next mark; the last section",
+    "runs to the end of the source. Sections with keep=false are removed.",
+    "Marks are mm:ss (or hh:mm:ss). 'label' is the internal description used",
+    "for OpenShot markers and VLC/ffmeta chapters; 'chapter' is the optional",
+    "short title used for the YouTube chapter list (falls back to 'label')."
+  ],
+  "sections": [
+    {
+      "mark": "00:00",
+      "keep": true,
+      "label": "Intro",
+      "chapter": "Intro"
+    },
+    {
+      "mark": "02:30",
+      "keep": false,
+      "label": "Cut: dead air / mistake"
+    },
+    {
+      "mark": "05:00",
+      "keep": true,
+      "label": "Main topic",
+      "chapter": "Main topic"
+    },
+    {
+      "mark": "10:00",
+      "keep": true,
+      "label": "Wrap-up and goodbye",
+      "chapter": "Wrap-up"
+    }
+  ]
+}
