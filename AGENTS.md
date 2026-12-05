@@ -23,7 +23,7 @@ mkvprobe.py ─ provides source metadata ─▶ render.py ─▶ <stem>.edition.
 | File | Role |
 |------|------|
 | `edition.example.json` | Template edit list (copied to the git-ignored `edition.json`) |
-| `mkvprobe.py` | Dependency-free MKV/EBML metadata reader (`probe(path)`) |
+| `mkvprobe.py` | Metadata reader: MKV/EBML parsed natively; MP4/MOV via ffprobe (`probe(path)`) |
 | `build_openshot.py` | Builds the `.osp` + chapter files; owns shared `load_plan()` |
 | `render.py` | Renders the cut mp4 with ffmpeg; embeds chapters |
 | `upload_youtube.py` | Uploads via YouTube Data API v3 |
@@ -114,6 +114,10 @@ that pair is what preserves audio on import.
   AAC, `+faststart`, and `-map_metadata/-map_chapters 1` from the `.ffmeta`.
 - ffmpeg discovery order: `--ffmpeg`, `VIDITOR_FFMPEG`/`FFMPEG`, `PATH`,
   `viditor.local.json`, `imageio-ffmpeg`.
+- MP4/MOV sources are probed with `ffprobe` (Matroska stays native). Discovery
+  order: `probe(..., ffprobe=)`, `VIDITOR_FFPROBE`/`FFPROBE`, `PATH`, then
+  `viditor.local.json`; `render.py --ffmpeg <path>` also points the probe at the
+  sibling ffprobe automatically.
 - `--limit SECONDS` gives a fast preview; `--preset ultrafast` for draft speed.
 
 ## YouTube upload

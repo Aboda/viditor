@@ -12,8 +12,111 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import build_openshot as bo  # noqa: E402
+import mkvprobe  # noqa: E402
 import render  # noqa: E402
 import upload_youtube as yt  # noqa: E402
+
+# Optional real-fixture check for the MP4 path: point VIDITOR_TEST_MP4 at a real
+# phone MP4, or leave it unset and the workspace's M0 fixture is used when
+# present. The test skips itself when neither the file nor ffprobe exists, so
+# the suite stays runnable on a bare interpreter.
+MP4_FIXTURE = os.environ.get("VIDITOR_TEST_MP4") or os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                 "..", "..", "..", "work", "m0", "clips", "g7power",
+                 "VID_20261130_164254209.mp4"))
+
+
+class ContainerTests(unittest.TestCase):
+    def test_detect_ebml(self):
+        header = b"\x1aE\xdf\xa3" + b"\x00" * 12
+        self.assertEqual(mkvprobe.detect_container_from_header(header), "matroska")
+
+    def test_detect_iso_bmff(self):
+        header = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 8
+        self.assertEqual(mkvprobe.detect_container_from_header(header), "mp4")
+
+    def test_detect_unknown(self):
+        self.assertIsNone(mkvprobe.detect_container_from_header(b"RIFF0000WAVE"))
+        self.assertIsNone(mkvprobe.detect_container_from_header(b""))
+
+
+class Mp4MapTests(unittest.TestCase):
+    """The ffprobe JSON -> probe() mapping, without needing ffprobe itself."""
+
+    def _probe(self):
+        import tempfile
+        fd, path = tempfile.mkstemp(suffix=".mp4")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(b"\x00" * 16)
+        self.addCleanup(os.remove, path)
+        data = {
+            "format": {
+                "duration": "12.138667",
+                "tags": {"encoder": "Lavf60.16.100",
+                         "com.android.model": "moto g(7) power"},
+            },
+            "streams": [
+                {
+                    "index": 0, "codec_type": "video", "codec_name": "h264",
+                    "width": 1920, "height": 1080,
+                    "avg_frame_rate": "16335000/545201",
+                    "r_frame_rate": "120/1",
+                    "side_data_list": [{"rotation": -90}],
+                    "tags": {"language": "eng"},
+                },
+                {
+                    "index": 1, "codec_type": "audio", "codec_name": "aac",
+                    "sample_rate": "48000", "channels": 2,
+                    "tags": {"language": "eng"},
+                },
+            ],
+        }
+        return mkvprobe.mp4_info(path, data)
+
+    def test_duration_and_format(self):
+        info = self._probe()
+        self.assertEqual(info["format"], "mp4")
+        self.assertAlmostEqual(info["duration_seconds"], 12.138667, places=6)
+        self.assertEqual(info["writing_app"], "Lavf60.16.100")
+
+    def test_video_uses_display_dims_and_average_fps(self):
+        video = self._probe()["tracks"][0]
+        self.assertEqual(video["type"], 1)
+        # -90 degrees: portrait footage stored in a landscape container
+        self.assertEqual((video["width"], video["height"]), (1080, 1920))
+        self.assertEqual((video["coded_width"], video["coded_height"]), (1920, 1080))
+        self.assertEqual(video["rotation"], -90)
+        # avg_frame_rate, not the bogus r_frame_rate=120/1 tag
+        self.assertAlmostEqual(video["fps"], 29.9614, places=3)
+        self.assertEqual(video["default_duration_ns"], 33376247)
+
+    def test_audio_track(self):
+        audio = self._probe()["tracks"][1]
+        self.assertEqual(audio["type"], 2)
+        self.assertEqual(audio["sample_rate"], 48000)
+        self.assertEqual(audio["channels"], 2)
+
+    def test_build_openshot_accepts_probe_shape(self):
+        # load_plan/authour expects video["width"], info["duration_seconds"], etc.
+        info = self._probe()
+        self.assertIsNotNone(info["tracks"][0].get("width"))
+        self.assertIsNotNone(info.get("duration_seconds"))
+
+
+@unittest.skipUnless(os.path.isfile(MP4_FIXTURE) and mkvprobe.find_ffprobe(),
+                     "real MP4 fixture and ffprobe not available")
+class Mp4IntegrationTests(unittest.TestCase):
+    def test_probe_real_mp4(self):
+        self.assertEqual(mkvprobe.detect_container(MP4_FIXTURE), "mp4")
+        info = mkvprobe.probe(MP4_FIXTURE)
+        self.assertEqual(info["probe_backend"], "ffprobe")
+        video = [t for t in info["tracks"] if t["type"] == 1][0]
+        audio = [t for t in info["tracks"] if t["type"] == 2][0]
+        self.assertEqual((video["width"], video["height"]), (1080, 1920))
+        self.assertEqual(video["rotation"], -90)
+        self.assertAlmostEqual(info["duration_seconds"], 12.138667, places=3)
+        self.assertAlmostEqual(video["fps"], 29.961, places=2)
+        self.assertEqual((audio["sample_rate"], audio["channels"]), (48000, 2))
 
 
 class MarkTests(unittest.TestCase):

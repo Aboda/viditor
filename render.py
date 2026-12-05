@@ -10,6 +10,10 @@ environment variables, then ``ffmpeg`` on PATH, then an optional
 ``viditor.local.json`` (``{"ffmpeg": "..."}``), then a binary bundled by the
 ``imageio-ffmpeg`` pip package.
 
+MP4/MOV sources are probed with the sibling ``ffprobe`` of the resolved ffmpeg
+(when ``--ffmpeg`` names a full path), or via ``VIDITOR_FFPROBE``/``FFPROBE``/
+PATH as described in ``mkvprobe.py``.
+
 Usage:
     python render.py                      # write <stem>.edition.mp4
     python render.py --out cut.mp4
@@ -64,6 +68,21 @@ def find_ffmpeg(explicit=None):
         return imageio_ffmpeg.get_ffmpeg_exe()
     except (ImportError, OSError, RuntimeError):
         return None
+
+
+def set_ffprobe_hint(ffmpeg_path):
+    """Point mkvprobe at ffprobe when only ``--ffmpeg`` was given.
+
+    ``ffmpeg`` and ``ffprobe`` ship as a pair, so an explicit ffmpeg path is
+    enough to locate the probe used for MP4/MOV sources. An already-set
+    ``VIDITOR_FFPROBE`` always wins.
+    """
+    if os.environ.get("VIDITOR_FFPROBE"):
+        return
+    name = "ffprobe.exe" if ffmpeg_path.lower().endswith(".exe") else "ffprobe"
+    candidate = os.path.join(os.path.dirname(os.path.abspath(ffmpeg_path)), name)
+    if os.path.isfile(candidate):
+        os.environ["VIDITOR_FFPROBE"] = candidate
 
 
 def keep_ranges(segments):
@@ -124,6 +143,9 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true",
                         help="print the ffmpeg command without running it")
     args = parser.parse_args(argv)
+
+    if args.ffmpeg:
+        set_ffprobe_hint(args.ffmpeg)
 
     try:
         edition, meta, segments, _, _ = bo.load_plan(args.edition)
