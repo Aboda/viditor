@@ -1,0 +1,1658 @@
+#!/usr/bin/env python3
+"""Tests for viditor/subtitles.py.
+
+Run from projects/viditor:
+
+    C:\\Python311\\python.exe -m unittest tests.test_subtitles -v
+
+Everything is synthetic except RealTranscriptTests, which loads the local B04
+voice transcript when that temp fixture happens to be present and skips itself
+otherwise.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import html
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PROJECT_DIR = os.path.dirname(HERE)
+if PROJECT_DIR not in sys.path:
+    sys.path.insert(0, PROJECT_DIR)
+
+import subtitles as st  # noqa: E402
+
+REAL_TRANSCRIPT = r"C:\Users\above\AppData\Local\Temp\ao-check\voice-transcript.json"
+
+
+# --------------------------------------------------------------------------
+# builders and parsers shared by the tests
+
+
+def seg(start, end, text, items=None):
+    """A transcript segment; items is [(word, start, end), ...]."""
+    doc = {"start": start, "end": end, "text": text}
+    if items is not None:
+        doc["words"] = [{"word": word, "start": w_start, "end": w_end}
+                        for word, w_start, w_end in items]
+    return doc
+
+
+def make_transcript(*segments):
+    return {"schema": "coreback.transcript/v1", "language": "es",
+            "duration_s": 1000.0, "segments": list(segments)}
+
+
+def text_words(cues):
+    return " ".join(cue["text"] for cue in cues).split()
+
+
+def read_text(path):
+    with open(path, "r", encoding="utf-8", newline="") as handle:
+        return handle.read()
+
+
+def read_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def parse_srt(text):
+    """Parse the SRT output of format_srt into {index,start,end,text} blocks."""
+    stripped = text.strip("\n")
+    if not stripped:
+        return []
+    blocks = []
+    for raw in stripped.split("\n\n"):
+        lines = raw.split("\n")
+        left, right = lines[1].split(" --> ")
+        blocks.append({"index": int(lines[0]), "start": left, "end": right,
+                       "text": "\n".join(lines[2:])})
+    return blocks
+
+
+def parse_vtt(text):
+    """Parse the VTT output of format_vtt (the first block is WEBVTT)."""
+    stripped = text.strip("\n")
+    if not stripped:
+        return []
+    blocks = stripped.split("\n\n")
+    assert blocks[0] == "WEBVTT", blocks[0]
+    cues = []
+    for raw in blocks[1:]:
+        lines = raw.split("\n")
+        left, right = lines[0].split(" --> ")
+        cues.append({"start": left, "end": right, "text": "\n".join(lines[1:])})
+    return cues
+
+
+def ass_dialogues(text):
+    """Dialogue rows: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text."""
+    rows = []
+    for line in text.splitlines():
+        if line.startswith("Dialogue: "):
+            rows.append(line[len("Dialogue: "):].split(",", 9))
+    return rows
+
+
+def srt_ms(stamp):
+    hours, minutes, rest = stamp.split(":")
+    seconds, millis = rest.split(",")
+    return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(millis)
+
+
+def vtt_ms(stamp):
+    hours, minutes, rest = stamp.split(":")
+    seconds, millis = rest.split(".")
+    return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(millis)
+
+
+def ass_cs(stamp):
+    hours, minutes, rest = stamp.split(":")
+    seconds, centis = rest.split(".")
+    return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 100 + int(centis)
+
+
+class CaptionCase(unittest.TestCase):
+    """Assertions for the caption invariants every build must satisfy."""
+
+    def assertWellFormed(self, cues, duration, max_dur=5.0, max_chars=62):
+        previous_end = None
+        for cue in cues:
+            self.assertEqual(set(cue), {"start", "end", "text"})
+            self.assertIsInstance(cue["start"], float)
+            self.assertIsInstance(cue["end"], float)
+            self.assertIsInstance(cue["text"], str)
+            self.assertGreater(cue["end"], cue["start"])
+            self.assertGreaterEqual(cue["start"], 0.0)
+            self.assertLessEqual(cue["end"], duration + 1e-9)
+            self.assertEqual(cue["start"], round(cue["start"], 3))
+            self.assertEqual(cue["end"], round(cue["end"], 3))
+            self.assertEqual(cue["text"], " ".join(cue["text"].split()))
+            self.assertTrue(cue["text"])
+            self.assertNotIn("\n", cue["text"])
+            if len(cue["text"].split()) > 1:
+                self.assertLessEqual(len(cue["text"]), max_chars, cue["text"])
+                self.assertLessEqual(round(cue["end"] - cue["start"], 3),
+                                     max_dur + 1e-9, cue["text"])
+            if previous_end is not None:
+                self.assertGreaterEqual(cue["start"], previous_end - 1e-9, cues)
+            previous_end = cue["end"]
+
+
+# --------------------------------------------------------------------------
+# style
+
+
+class StyleTests(unittest.TestCase):
+    def test_default_style_matches_contract(self):
+        self.assertEqual(st.DEFAULT_STYLE, {
+            "name": "shorts_portrait_v1",
+            "font": "DejaVu Sans",
+            "font_size": 48,
+            "bold": True,
+            "primary_color": "#FFFFFF",
+            "outline_color": "#000000",
+            "outline": 3,
+            "shadow": 1,
+            "margin_l": 70,
+            "margin_r": 70,
+            "margin_v": 220,
+            "alignment": 2,
+            "max_line_chars": 32,
+            "max_lines": 2,
+            "max_cue_chars": 62,
+            "max_cue_duration_s": 5.0,
+            "min_cue_duration_s": 0.8,
+            "max_word_gap_s": 1.5,
+        })
+
+    def test_partial_override_keeps_defaults_and_does_not_mutate(self):
+        override = {"max_cue_chars": 30, "bold": False}
+        resolved = st.resolve_style(override)
+        self.assertEqual(resolved["max_cue_chars"], 30)
+        self.assertFalse(resolved["bold"])
+        self.assertEqual(resolved["font"], "DejaVu Sans")
+        self.assertEqual(resolved["max_cue_duration_s"], 5.0)
+        self.assertEqual(resolved["name"], "shorts_portrait_v1")
+        self.assertTrue(set(st.DEFAULT_STYLE) <= set(resolved))
+        self.assertEqual(override, {"max_cue_chars": 30, "bold": False})
+        self.assertEqual(st.DEFAULT_STYLE["max_cue_chars"], 62)
+        self.assertTrue(st.DEFAULT_STYLE["bold"])
+
+    def test_invalid_style_values_fall_back(self):
+        resolved = st.resolve_style({
+            "font_size": 0,
+            "max_line_chars": "oops",
+            "max_lines": -1,
+            "alignment": 99,
+            "primary_color": "red",
+            "bold": "yes",
+            "max_cue_duration_s": 0,
+            "min_cue_duration_s": -1,
+            "max_word_gap_s": -2,
+            "margin_v": "many",
+        })
+        for key in ("font_size", "max_line_chars", "max_lines", "alignment",
+                    "primary_color", "bold", "max_cue_duration_s",
+                    "min_cue_duration_s", "max_word_gap_s", "margin_v"):
+            self.assertEqual(resolved[key], st.DEFAULT_STYLE[key], key)
+
+    def test_preset_name_unknown_preset_and_bad_type(self):
+        self.assertEqual(st.resolve_style("shorts_portrait_v1"), st.DEFAULT_STYLE)
+        with self.assertRaises(st.SubtitleError):
+            st.resolve_style("no_such_style")
+        with self.assertRaises(st.SubtitleError):
+            st.resolve_style(42)
+
+    def test_colors_and_font_are_normalised(self):
+        resolved = st.resolve_style({"primary_color": "#abcdef", "outline_color": "0f0",
+                                     "font": "DejaVu Sans, Bold"})
+        self.assertEqual(resolved["primary_color"], "#ABCDEF")
+        self.assertEqual(resolved["outline_color"], "#00FF00")
+        self.assertEqual(resolved["font"], "DejaVu Sans Bold")
+
+    def test_unknown_style_keys_are_kept(self):
+        resolved = st.resolve_style({"name": "custom_v2", "owner_note": "keep me"})
+        self.assertEqual(resolved["name"], "custom_v2")
+        self.assertEqual(resolved["owner_note"], "keep me")
+
+
+# --------------------------------------------------------------------------
+# offset
+
+
+class OffsetTests(CaptionCase):
+    def test_offset_shifts_all_cue_times(self):
+        transcript = make_transcript(
+            seg(0.0, 1.0, "hola mundo", [("hola", 0.0, 0.5), ("mundo", 0.5, 1.0)]),
+            seg(2.0, 3.0, "otra vez", [("otra", 2.0, 2.4), ("vez", 2.4, 3.0)]),
+        )
+        base = st.build_cues(transcript, duration_s=10.0)
+        shifted = st.build_cues(transcript, offset_s=2.5, duration_s=20.0)
+        self.assertEqual(len(base), 2)
+        self.assertEqual(len(shifted), 2)
+        for before, after in zip(base, shifted):
+            self.assertEqual(after["text"], before["text"])
+            self.assertAlmostEqual(after["start"], before["start"] + 2.5, places=3)
+            self.assertAlmostEqual(after["end"], before["end"] + 2.5, places=3)
+        self.assertEqual(shifted, [
+            {"start": 2.5, "end": 3.5, "text": "hola mundo"},
+            {"start": 4.5, "end": 5.5, "text": "otra vez"},
+        ])
+        self.assertWellFormed(shifted, 20.0)
+
+    def test_negative_offset_clips_at_zero(self):
+        transcript = make_transcript(
+            seg(0.0, 3.0, "uno dos", [("uno", 0.0, 1.5), ("dos", 1.5, 3.0)]))
+        cues = st.build_cues(transcript, offset_s=-0.5, duration_s=5.0)
+        self.assertEqual(cues, [{"start": 0.0, "end": 2.5, "text": "uno dos"}])
+        self.assertWellFormed(cues, 5.0)
+
+    def test_offset_pushes_cues_past_target_and_drops_them(self):
+        transcript = make_transcript(
+            seg(0.0, 1.0, "hola", [("hola", 0.0, 1.0)]))
+        self.assertEqual(st.build_cues(transcript, offset_s=10.0, duration_s=5.0), [])
+
+    def test_invalid_offset_raises(self):
+        transcript = make_transcript(seg(0.0, 1.0, "x"))
+        for bad in (float("nan"), float("inf"), "abc", True, None):
+            with self.subTest(offset=bad):
+                with self.assertRaises(st.SubtitleError):
+                    st.build_cues(transcript, offset_s=bad, duration_s=5.0)
+
+
+# --------------------------------------------------------------------------
+# ranges
+
+
+class RangeTests(CaptionCase):
+    def test_single_range_clips_and_remaps(self):
+        transcript = make_transcript(
+            seg(9.0, 13.0, "uno dos tres cuatro",
+                [("uno", 9.0, 10.6), ("dos", 10.6, 11.4),
+                 ("tres", 11.4, 12.4), ("cuatro", 12.4, 12.8)]),
+            seg(20.0, 21.0, "tarde", [("tarde", 20.0, 21.0)]),
+        )
+        cues = st.build_cues(transcript, ranges=[{"in_s": 10.0, "out_s": 12.0}])
+        self.assertEqual(cues, [{"start": 0.0, "end": 2.0, "text": "uno dos tres"}])
+        self.assertWellFormed(cues, 2.0)
+
+    def test_dict_pair_and_tuple_range_forms_are_equivalent(self):
+        transcript = make_transcript(
+            seg(9.0, 13.0, "uno dos tres cuatro",
+                [("uno", 9.0, 10.6), ("dos", 10.6, 11.4),
+                 ("tres", 11.4, 12.4), ("cuatro", 12.4, 12.8)]),
+        )
+        forms = [
+            [{"in_s": 10.0, "out_s": 12.0}],
+            [(10.0, 12.0)],
+            [[10.0, 12.0]],
+            ((10.0, 12.0),),
+        ]
+        results = [st.build_cues(transcript, ranges=form) for form in forms]
+        for result in results:
+            self.assertEqual(result, results[0])
+
+    def test_multiple_ranges_remap_in_given_order(self):
+        transcript = make_transcript(
+            seg(9.0, 13.0, "uno dos tres cuatro",
+                [("uno", 9.0, 10.6), ("dos", 10.6, 11.4),
+                 ("tres", 11.4, 12.4), ("cuatro", 12.4, 12.8)]),
+            seg(20.0, 22.4, "cinco seis",
+                [("cinco", 20.0, 21.0), ("seis", 21.2, 22.4)]),
+        )
+        cues = st.build_cues(transcript, ranges=[(10.0, 12.0), (20.0, 22.0)])
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 2.0, "text": "uno dos tres"},
+            {"start": 2.0, "end": 4.0, "text": "cinco seis"},
+        ])
+        self.assertWellFormed(cues, 4.0)
+
+    def test_duration_caps_the_concatenated_timeline(self):
+        transcript = make_transcript(
+            seg(9.0, 13.0, "uno dos tres cuatro",
+                [("uno", 9.0, 10.6), ("dos", 10.6, 11.4),
+                 ("tres", 11.4, 12.4), ("cuatro", 12.4, 12.8)]),
+            seg(20.0, 22.4, "cinco seis",
+                [("cinco", 20.0, 21.0), ("seis", 21.2, 22.4)]),
+        )
+        ranges = [(10.0, 12.0), (20.0, 22.0)]
+        cues = st.build_cues(transcript, ranges=ranges, duration_s=3.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 2.0, "text": "uno dos tres"},
+            {"start": 2.0, "end": 3.0, "text": "cinco"},
+        ])
+        self.assertWellFormed(cues, 3.0)
+        self.assertEqual(st.timeline_duration(transcript, ranges=ranges), 4.0)
+        self.assertEqual(st.timeline_duration(transcript, ranges=ranges, duration_s=3.0), 3.0)
+        self.assertEqual(st.timeline_duration(transcript, ranges=ranges, duration_s=100.0), 4.0)
+        self.assertEqual(st.timeline_duration(transcript, ranges=ranges, duration_s=0.0), 0.0)
+
+    def test_straddling_word_is_shown_once_at_the_cut(self):
+        transcript = make_transcript(
+            seg(0.0, 4.0, "mitad", [("mitad", 11.0, 13.0)]))
+        cues = st.build_cues(transcript, ranges=[(10.0, 12.0), (12.0, 14.0)])
+        self.assertEqual(cues, [{"start": 1.0, "end": 2.0, "text": "mitad"}])
+        self.assertEqual(text_words(cues), ["mitad"])
+        self.assertWellFormed(cues, 4.0)
+
+    def test_adjacent_ranges_leave_cut_adjacent_cues(self):
+        transcript = make_transcript(
+            seg(0.0, 4.0, "b c", [("b", 10.0, 11.0), ("c", 11.0, 12.0)]))
+        cues = st.build_cues(transcript, ranges=[(9.0, 11.0), (11.0, 13.0)])
+        self.assertEqual(cues, [
+            {"start": 1.0, "end": 2.0, "text": "b"},
+            {"start": 2.0, "end": 3.0, "text": "c"},
+        ])
+        self.assertWellFormed(cues, 4.0)
+
+    def test_empty_ranges_list_gives_no_cues(self):
+        transcript = make_transcript(seg(0.0, 1.0, "hola"))
+        self.assertEqual(st.build_cues(transcript, ranges=[]), [])
+        self.assertEqual(st.timeline_duration(transcript, ranges=[]), 0.0)
+        self.assertEqual(st.build_cues(transcript, ranges=[], duration_s=10.0), [])
+
+    def test_invalid_ranges_raise_subtitle_error(self):
+        transcript = make_transcript(seg(0.0, 1.0, "hola"))
+        bad_ranges = [
+            [{"in_s": 2.0, "out_s": 1.0}],
+            [{"in_s": 0.0, "out_s": 0.0}],
+            [{"in_s": 0.0}],
+            [{"in": 0.0, "out": 1.0}],
+            [("a", 1.0)],
+            [(0.0, 1.0, 2.0)],
+            [None],
+            [{"in_s": float("nan"), "out_s": 1.0}],
+            "0-1",
+            {"in_s": 0.0, "out_s": 1.0},
+        ]
+        for bad in bad_ranges:
+            with self.subTest(ranges=bad):
+                with self.assertRaises(st.SubtitleError):
+                    st.build_cues(transcript, ranges=bad)
+
+    def test_ranges_are_shifted_with_the_offset(self):
+        transcript = make_transcript(
+            seg(0.0, 4.0, "mitad", [("mitad", 0.0, 4.0)]))
+        # offset 40.441 moves the word to 40.441-44.441; the range is on the
+        # working-master timeline (after the shift).
+        cues = st.build_cues(transcript, offset_s=40.441,
+                             ranges=[(40.941, 43.941)], duration_s=5.0)
+        self.assertEqual(cues, [{"start": 0.0, "end": 3.0, "text": "mitad"}])
+        self.assertWellFormed(cues, 5.0)
+
+
+# --------------------------------------------------------------------------
+# splitting long segments
+
+
+class SplittingTests(CaptionCase):
+    def test_long_segment_splits_at_word_times_by_duration(self):
+        items = [("w%d" % i, i * 0.75, (i + 1) * 0.75) for i in range(8)]
+        transcript = make_transcript(
+            seg(0.0, 6.0, " ".join(word for word, _, _ in items), items))
+        cues = st.build_cues(transcript, duration_s=7.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 3.0, "text": "w0 w1 w2 w3"},
+            {"start": 3.0, "end": 6.0, "text": "w4 w5 w6 w7"},
+        ])
+        self.assertWellFormed(cues, 7.0)
+        self.assertEqual(text_words(cues), [word for word, _, _ in items])
+        # Both groups end exactly at a word boundary, and the 8 words are
+        # balanced 4 + 4 instead of a greedy 6 + 2.
+        self.assertEqual([cue["end"] for cue in cues], [3.0, 6.0])
+
+    def test_line_grid_splits_before_a_third_wrapped_line(self):
+        items = [("palabra%d" % i, i * 0.3, (i + 1) * 0.3) for i in range(12)]
+        transcript = make_transcript(
+            seg(0.0, 3.6, " ".join(word for word, _, _ in items), items))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual([cue["text"] for cue in cues], [
+            "palabra0 palabra1 palabra2 palabra3 palabra4 palabra5",
+            "palabra6 palabra7 palabra8 palabra9 palabra10 palabra11",
+        ])
+        self.assertEqual([(cue["start"], cue["end"]) for cue in cues],
+                         [(0.0, 1.8), (1.8, 3.6)])
+        # seven 8-char words would be 62 chars but need three lines of 32;
+        # the builder splits at six words so the formatted cue stays 2 x <=32.
+        for block in parse_srt(st.format_srt(cues)):
+            rows = block["text"].split("\n")
+            self.assertLessEqual(len(rows), 2, rows)
+            self.assertTrue(all(len(row) <= 32 for row in rows), rows)
+        self.assertWellFormed(cues, 5.0)
+
+    def test_char_budget_62_is_enforced_at_the_exact_boundary(self):
+        first = "a" * 31
+        second = "b" * 30
+        # 31 + 1 + 30 = 62 joined characters: exactly the budget, and the two
+        # long words wrap to two lines of at most 32 columns.
+        transcript = make_transcript(
+            seg(0.0, 2.0, "x", [(first, 0.0, 1.0), (second, 1.0, 2.0)]))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [{"start": 0.0, "end": 2.0,
+                                 "text": first + " " + second}])
+        self.assertEqual(len(cues[0]["text"]), 62)
+        rows = parse_srt(st.format_srt(cues))[0]["text"].split("\n")
+        self.assertEqual(rows, [first, second])
+
+        # One character more (63) cannot fit; the words must split, even
+        # though each is short enough for its own cue and line.
+        longer = "a" * 32
+        transcript = make_transcript(
+            seg(0.0, 2.0, "x", [(longer, 0.0, 1.0), (second, 1.0, 2.0)]))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 1.0, "text": longer},
+            {"start": 1.0, "end": 2.0, "text": second},
+        ])
+        self.assertTrue(all(len(cue["text"]) <= 62 for cue in cues))
+        self.assertWellFormed(cues, 5.0)
+
+    def test_balanced_split_moves_trailing_words_out_of_an_orphan_group(self):
+        # The shape of the first master segment: 18 words / 91 joined chars.
+        # A greedy split gave 25 / 55 / 9 chars with the last cue being only
+        # "acomodas."; balancing keeps the same three cues as 25 / 30 / 34.
+        items = [
+            ("Este", 0.0, 1.6), ("está", 0.0, 1.6), ("acá", 1.6, 2.08),
+            ("tu", 2.08, 2.48), ("historia", 2.48, 3.68), ("y", 3.68, 5.5),
+            ("supongo", 5.5, 6.5), ("que", 6.5, 6.62), ("lo", 6.62, 6.7),
+            ("vamos", 6.7, 6.82), ("a", 6.82, 6.94), ("hacer", 6.94, 7.08),
+            ("todavía", 7.08, 7.24), ("más", 7.24, 7.46),
+            ("grande", 7.46, 7.66), ("si", 7.66, 7.8), ("te", 7.8, 7.92),
+            ("acomodas.", 7.92, 8.34),
+        ]
+        text = " ".join(word for word, _, _ in items)
+        self.assertEqual(len(items), 18)
+        self.assertEqual(len(text), 91)
+        cues = st.build_cues(make_transcript(seg(0.0, 8.34, text, items)),
+                             duration_s=10.0)
+        self.assertEqual([len(cue["text"]) for cue in cues], [25, 30, 34])
+        self.assertEqual([len(cue["text"].split()) for cue in cues], [5, 7, 6])
+        self.assertEqual(cues[-1]["text"], "todavía más grande si te acomodas.")
+        self.assertEqual(text_words(cues), [word for word, _, _ in items])
+        self.assertGreater(len(cues[-1]["text"].split()), 3)
+        self.assertEqual([(cue["start"], cue["end"]) for cue in cues],
+                         [(0.0, 3.68), (3.68, 7.08), (7.08, 8.34)])
+        self.assertWellFormed(cues, 10.0)
+
+    def test_two_group_split_does_not_leave_a_one_word_tail(self):
+        # 13 words / 68 chars: greedy gives 62 + "trece"; balanced gives 36 / 31.
+        words = ["uno", "dos", "tres", "cuatro", "cinco", "seis", "siete",
+                 "ocho", "nueve", "diez", "once", "doce", "trece"]
+        items = [(word, i * 0.3, (i + 1) * 0.3) for i, word in enumerate(words)]
+        text = " ".join(words)
+        self.assertEqual(len(text), 68)
+        cues = st.build_cues(make_transcript(seg(0.0, 3.9, text, items)),
+                             duration_s=5.0)
+        self.assertEqual([cue["text"] for cue in cues], [
+            "uno dos tres cuatro cinco seis siete",
+            "ocho nueve diez once doce trece",
+        ])
+        self.assertEqual([(cue["start"], cue["end"]) for cue in cues],
+                         [(0.0, 2.1), (2.1, 3.9)])
+        self.assertGreater(len(cues[-1]["text"].split()), 3)
+        self.assertEqual(text_words(cues), words)
+        self.assertWellFormed(cues, 5.0)
+
+    def test_balanced_tie_prefers_a_clause_boundary(self):
+        # The 12-character budget forces two cues.  Splitting after "b," and
+        # after "ccc" both give 4 + 8 chars (same squared-length cost); the
+        # clause punctuation after "b," breaks the tie.
+        items = [("A", 0.0, 0.5), ("b,", 0.5, 1.0), ("ccc", 1.0, 2.0),
+                 ("dddd", 2.0, 3.0)]
+        cues = st.build_cues(
+            make_transcript(seg(0.0, 3.0, "A b, ccc dddd", items)),
+            duration_s=5.0, style={"max_cue_chars": 12})
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 1.0, "text": "A b,"},
+            {"start": 1.0, "end": 3.0, "text": "ccc dddd"},
+        ])
+        self.assertEqual(text_words(cues), ["A", "b,", "ccc", "dddd"])
+        self.assertWellFormed(cues, 5.0, max_chars=12)
+
+    def test_rebalancing_does_not_merge_across_a_pause(self):
+        # A >max_word_gap_s pause forces the split; the short second pause-run
+        # is not padded by stealing words across the silence.
+        items = [("Bueno", 0.0, 0.5), ("ya", 0.5, 0.8), ("vamos", 0.8, 1.2),
+                 ("a", 1.2, 1.4), ("empezar", 1.4, 2.0),
+                 ("ahora", 4.0, 4.4), ("mismo", 4.4, 4.9)]
+        transcript = make_transcript(
+            seg(0.0, 4.9, "Bueno ya vamos a empezar ahora mismo", items))
+        cues = st.build_cues(transcript, duration_s=8.0)
+        self.assertEqual([cue["text"] for cue in cues],
+                         ["Bueno ya vamos a empezar", "ahora mismo"])
+        self.assertEqual(cues[1]["start"], 4.0)
+        self.assertGreaterEqual(cues[1]["start"] - cues[0]["end"], 1.5)
+        self.assertWellFormed(cues, 8.0)
+
+    def test_pause_split_survives_a_long_overlapping_token(self):
+        # The first token's 30-second end overlaps the next words; once it is
+        # cut off at max_cue_duration_s, the 2 s pause between "uno" and "dos"
+        # must still split them (a run computed from the cumulative max end
+        # alone would wrongly hide that pause).
+        items = [("largo", 0.0, 30.0), ("uno", 10.0, 11.0), ("dos", 13.0, 14.0)]
+        transcript = make_transcript(seg(0.0, 30.0, "largo uno dos", items))
+        cues = st.build_cues(transcript, duration_s=20.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 5.0, "text": "largo"},
+            {"start": 10.0, "end": 11.0, "text": "uno"},
+            {"start": 13.0, "end": 14.0, "text": "dos"},
+        ])
+        self.assertWellFormed(cues, 20.0)
+
+    def test_single_overlong_word_is_never_broken_and_duration_is_capped(self):
+        word = "supercalifragilisticoespialidoso"
+        transcript = make_transcript(seg(0.0, 8.0, word, [(word, 0.0, 8.0)]))
+        cues = st.build_cues(transcript, duration_s=10.0,
+                             style={"max_cue_chars": 10, "max_cue_duration_s": 2.0})
+        self.assertEqual(cues, [{"start": 0.0, "end": 2.0, "text": word}])
+
+    def test_segment_boundaries_are_cue_boundaries(self):
+        transcript = make_transcript(
+            seg(0.0, 0.5, "uno", [("uno", 0.0, 0.5)]),
+            seg(0.5, 1.0, "dos", [("dos", 0.5, 1.0)]),
+        )
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 0.5, "text": "uno"},
+            {"start": 0.5, "end": 1.3, "text": "dos"},
+        ])
+
+    def test_no_word_or_punctuation_changes_in_cues_or_formats(self):
+        spoken = ["¡Hola,", "mundo!", "¿Qué", "tal?", "cuesta", "3,50", "€", "hoy?"]
+        items = [(word, i * 0.5, (i + 1) * 0.5) for i, word in enumerate(spoken)]
+        source = " ".join(spoken)
+        transcript = make_transcript(seg(0.0, 4.0, source, items))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(len(cues), 1)
+        self.assertEqual(cues[0]["text"], source)
+        self.assertEqual((cues[0]["start"], cues[0]["end"]), (0.0, 4.0))
+        self.assertEqual(text_words(cues), spoken)
+
+        srt_blocks = parse_srt(st.format_srt(cues))
+        self.assertEqual(len(srt_blocks), 1)
+        self.assertEqual(srt_blocks[0]["text"].split(), spoken)
+
+        vtt_blocks = parse_vtt(st.format_vtt(cues))
+        self.assertEqual(len(vtt_blocks), 1)
+        self.assertEqual(vtt_blocks[0]["text"].split(), spoken)
+
+        dialogue = ass_dialogues(st.format_ass(cues))[0]
+        self.assertEqual(dialogue[9].replace("\\N", " ").split(), spoken)
+
+        # the builder must not have rewritten the input
+        self.assertEqual(transcript["segments"][0]["text"], source)
+        self.assertEqual([word["word"] for word in transcript["segments"][0]["words"]],
+                         spoken)
+
+    def test_accented_words_are_preserved_exactly(self):
+        spoken = ["Este", "está", "acá", "y", "supongo", "que", "lo", "vamos",
+                  "a", "hacer", "todavía", "más", "grande"]
+        items = [(word, i * 0.3, (i + 1) * 0.3) for i, word in enumerate(spoken)]
+        transcript = make_transcript(
+            seg(0.0, 3.9, " ".join(spoken), items))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertGreater(len(cues), 1)  # 67 chars: longer than the 62 budget
+        self.assertEqual(text_words(cues), spoken)
+        srt = st.format_srt(cues)
+        self.assertIn("todavía", srt)
+        self.assertIn("está", srt)
+        self.assertIn("más", srt)
+        self.assertNotIn("\ufffd", srt)
+        self.assertWellFormed(cues, 5.0)
+
+
+# --------------------------------------------------------------------------
+# word gaps
+
+
+class GapTests(CaptionCase):
+    def test_gap_over_max_word_gap_splits(self):
+        transcript = make_transcript(seg(0.0, 3.0, "uno dos tres", [
+            ("uno", 0.0, 0.5), ("dos", 2.01, 2.5), ("tres", 2.6, 3.0)]))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 0.8, "text": "uno"},
+            {"start": 2.01, "end": 3.0, "text": "dos tres"},
+        ])
+        self.assertWellFormed(cues, 5.0)
+
+    def test_gap_equal_to_max_word_gap_does_not_split(self):
+        transcript = make_transcript(seg(0.0, 2.5, "uno dos", [
+            ("uno", 0.0, 0.5), ("dos", 2.0, 2.5)]))
+        self.assertEqual(st.build_cues(transcript, duration_s=5.0),
+                         [{"start": 0.0, "end": 2.5, "text": "uno dos"}])
+
+    def test_custom_gap_threshold(self):
+        transcript = make_transcript(seg(0.0, 2.5, "uno dos", [
+            ("uno", 0.0, 0.5), ("dos", 2.0, 2.5)]))
+        cues = st.build_cues(transcript, duration_s=5.0,
+                             style={"max_word_gap_s": 0.5})
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 0.8, "text": "uno"},
+            {"start": 2.0, "end": 2.8, "text": "dos"},
+        ])
+        merged = st.build_cues(transcript, duration_s=5.0,
+                               style={"max_word_gap_s": 3.0})
+        self.assertEqual(merged, [{"start": 0.0, "end": 2.5, "text": "uno dos"}])
+
+
+# --------------------------------------------------------------------------
+# minimum display duration
+
+
+class MinDurationTests(CaptionCase):
+    def test_short_cue_is_extended_to_the_minimum(self):
+        transcript = make_transcript(
+            seg(0.0, 0.4, "Hola", [("Hola", 0.0, 0.4)]))
+        self.assertEqual(st.build_cues(transcript, duration_s=5.0),
+                         [{"start": 0.0, "end": 0.8, "text": "Hola"}])
+
+    def test_extension_stops_at_the_next_cue(self):
+        transcript = make_transcript(
+            seg(0.0, 0.3, "uno", [("uno", 0.0, 0.3)]),
+            seg(0.5, 1.0, "dos", [("dos", 0.5, 1.0)]),
+        )
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 0.5, "text": "uno"},
+            {"start": 0.5, "end": 1.3, "text": "dos"},
+        ])
+        self.assertLess(cues[0]["end"] - cues[0]["start"], 0.8)
+
+    def test_extension_stops_at_a_range_end_and_never_crosses_a_cut(self):
+        transcript = make_transcript(
+            seg(0.05, 0.25, "uno", [("uno", 0.05, 0.25)]),
+            seg(10.0, 12.0, "dos", [("dos", 10.0, 10.3)]),
+        )
+        cues = st.build_cues(transcript, ranges=[(0.0, 0.5), (10.0, 12.0)])
+        self.assertEqual(cues, [
+            {"start": 0.05, "end": 0.5, "text": "uno"},
+            {"start": 0.5, "end": 1.3, "text": "dos"},
+        ])
+        self.assertWellFormed(cues, 2.5)
+
+    def test_extension_stops_at_target_duration(self):
+        transcript = make_transcript(
+            seg(0.0, 0.3, "uno", [("uno", 0.0, 0.3)]))
+        self.assertEqual(st.build_cues(transcript, duration_s=0.5),
+                         [{"start": 0.0, "end": 0.5, "text": "uno"}])
+        self.assertEqual(st.build_cues(transcript, duration_s=5.0),
+                         [{"start": 0.0, "end": 0.8, "text": "uno"}])
+
+    def test_min_duration_respects_max_cue_duration(self):
+        transcript = make_transcript(
+            seg(0.0, 0.2, "uno", [("uno", 0.0, 0.2)]))
+        cues = st.build_cues(transcript, duration_s=5.0,
+                             style={"min_cue_duration_s": 3.0,
+                                    "max_cue_duration_s": 1.0})
+        self.assertEqual(cues, [{"start": 0.0, "end": 1.0, "text": "uno"}])
+
+    def test_zero_length_cue_is_dropped(self):
+        transcript = make_transcript(seg(1.0001, 1.0002, "x"))
+        self.assertEqual(st.build_cues(transcript, duration_s=5.0), [])
+
+
+# --------------------------------------------------------------------------
+# overlap removal
+
+
+class OverlapTests(CaptionCase):
+    def test_overlapping_word_times_trim_the_earlier_cue(self):
+        transcript = make_transcript(seg(0.0, 2.0, "a b", [
+            ("a", 0.0, 1.0), ("b", 0.9, 1.9)]))
+        cues = st.build_cues(transcript, duration_s=3.0,
+                             style={"max_cue_chars": 1})
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 0.9, "text": "a"},
+            {"start": 0.9, "end": 1.9, "text": "b"},
+        ])
+        self.assertWellFormed(cues, 3.0)
+
+    def test_later_cue_inside_previous_is_kept_without_overlap(self):
+        transcript = make_transcript(
+            seg(0.0, 2.0, "uno", [("uno", 0.0, 2.0)]),
+            seg(0.5, 1.0, "dos", [("dos", 0.5, 1.0)]),
+        )
+        cues = st.build_cues(transcript, duration_s=3.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 0.5, "text": "uno"},
+            {"start": 0.5, "end": 1.3, "text": "dos"},
+        ])
+        self.assertWellFormed(cues, 3.0)
+
+    def test_same_start_cues_are_both_kept(self):
+        transcript = make_transcript(
+            seg(0.0, 2.0, "uno", [("uno", 0.0, 2.0)]),
+            seg(0.0, 1.0, "dos", [("dos", 0.0, 1.0)]),
+        )
+        cues = st.build_cues(transcript, duration_s=3.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 1.0, "text": "dos"},
+            {"start": 1.0, "end": 2.0, "text": "uno"},
+        ])
+        self.assertEqual(sorted(text_words(cues)), ["dos", "uno"])
+        self.assertWellFormed(cues, 3.0)
+
+    def test_messy_transcript_still_satisfies_every_invariant(self):
+        transcript = make_transcript(
+            seg(0.0, 5.0, "uno dos tres", [
+                ("uno", 0.0, 3.0), ("dos", 2.0, 4.0), ("tres", 3.5, 5.5)]),
+            seg(2.0, 3.0, "cuatro", [("cuatro", 2.0, 3.0)]),
+            seg(5.0, 5.0, "cero", [("cero", 5.0, 5.0)]),
+            seg(20.0, 21.0, "tarde", [("tarde", 20.0, 21.0)]),
+        )
+        cues = st.build_cues(transcript, duration_s=10.0)
+        self.assertTrue(cues)
+        self.assertNotIn("tarde", text_words(cues))
+        self.assertWellFormed(cues, 10.0)
+
+
+# --------------------------------------------------------------------------
+# malformed / missing timing and other edge cases
+
+
+class EdgeCaseTests(CaptionCase):
+    def test_empty_transcript_yields_no_cues(self):
+        self.assertEqual(st.build_cues({"segments": []}), [])
+        self.assertEqual(st.build_cues({"segments": []}, duration_s=10.0), [])
+        self.assertEqual(st.timeline_duration({"segments": []}), 0.0)
+        self.assertEqual(st.timeline_duration({"segments": []}, duration_s=10.0), 10.0)
+
+    def test_missing_or_wrong_segments_raises(self):
+        for bad in ({}, {"segments": "x"}, {"segments": None}, [], "segments"):
+            with self.subTest(transcript=bad):
+                with self.assertRaises(st.SubtitleError):
+                    st.build_cues(bad)
+
+    def test_empty_and_non_text_segments_are_skipped(self):
+        transcript = make_transcript(
+            {"start": 0.0, "end": 1.0, "text": "   "},
+            {"start": 1.0, "end": 2.0, "text": "", "words": []},
+            {"start": 2.0, "end": 3.0, "text": "  ",
+             "words": [{"word": "  ", "start": 2.0, "end": 3.0}]},
+            "not a segment",
+            None,
+            seg(3.0, 4.0, "mundo", [("mundo", 3.0, 4.0)]),
+        )
+        self.assertEqual(st.build_cues(transcript, duration_s=6.0),
+                         [{"start": 3.0, "end": 4.0, "text": "mundo"}])
+
+    def test_wordless_segment_uses_its_text_and_span(self):
+        transcript = make_transcript(seg(0.0, 2.0, "uno dos"))
+        self.assertEqual(st.build_cues(transcript, duration_s=5.0),
+                         [{"start": 0.0, "end": 2.0, "text": "uno dos"}])
+
+    def test_wordless_long_segment_is_split_not_dropped(self):
+        spoken = ["uno", "dos", "tres", "cuatro", "cinco", "seis", "siete",
+                  "ocho", "nueve", "diez", "once", "doce", "trece", "catorce",
+                  "quince", "dieciseis", "diecisiete", "dieciocho",
+                  "diecinueve", "veinte"]
+        transcript = make_transcript(seg(0.0, 10.0, " ".join(spoken)))
+        cues = st.build_cues(transcript, duration_s=12.0)
+        self.assertGreaterEqual(len(cues), 2)
+        self.assertEqual(text_words(cues), spoken)
+        self.assertWellFormed(cues, 12.0)
+        # distributed word times keep the cue boundaries inside the span
+        self.assertEqual(cues[0]["start"], 0.0)
+        self.assertLess(cues[0]["end"], 10.0)
+
+    def test_wordless_segment_without_timing_uses_cursor(self):
+        transcript = {"segments": [
+            {"start": 0.0, "end": 1.0, "text": "inicio"},
+            {"text": "sigue"},
+        ]}
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 1.0, "text": "inicio"},
+            {"start": 1.0, "end": 1.8, "text": "sigue"},
+        ])
+
+    def test_fully_untimed_first_segment_starts_at_zero(self):
+        transcript = {"segments": [{"text": "hola mundo"}]}
+        cues = st.build_cues(transcript, duration_s=5.0)
+        # The fallback duration is the reading-time estimate clamped to
+        # min_cue_duration_s (10 chars / 14 cps < 0.8 s).
+        self.assertEqual(cues, [{"start": 0.0, "end": 0.8, "text": "hola mundo"}])
+        self.assertWellFormed(cues, 5.0)
+
+    def test_per_word_invalid_times_fall_back(self):
+        items = [("uno", None, None), ("dos", 10.5, None),
+                 ("tres", "oops", 11.5), ("cuatro", 11.5, 11.2)]
+        transcript = make_transcript(
+            seg(10.0, 12.0, "uno dos tres cuatro", items))
+        cues = st.build_cues(transcript, duration_s=20.0)
+        self.assertEqual(cues, [{"start": 10.0, "end": 12.0,
+                                 "text": "uno dos tres cuatro"}])
+        self.assertWellFormed(cues, 20.0)
+
+    def test_zero_length_asr_word_at_a_shared_boundary_is_kept(self):
+        items = [(" Este", 0.0, 0.0), (" está", 0.0, 1.6), (" acá", 1.6, 2.0)]
+        transcript = make_transcript(seg(0.0, 2.0, "Este está acá", items))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [{"start": 0.0, "end": 2.0,
+                                 "text": "Este está acá"}])
+        self.assertEqual(text_words(cues), ["Este", "está", "acá"])
+
+    def test_zero_length_last_word_uses_the_next_boundary(self):
+        items = [("Sí,", 10.8, 11.24), ("así", 11.84, 11.84), ("los", 11.84, 12.08)]
+        transcript = make_transcript(seg(10.8, 12.08, "Sí, así los", items))
+        cues = st.build_cues(transcript, duration_s=20.0)
+        self.assertEqual(cues, [{"start": 10.8, "end": 12.08,
+                                 "text": "Sí, así los"}])
+        self.assertWellFormed(cues, 20.0)
+
+    def test_inverted_and_missing_segment_times_do_not_crash(self):
+        transcript = {"segments": [
+            {"text": "sin tiempos"},
+            {"start": "bad", "end": "bad", "text": "malos"},
+            {"start": 5.0, "end": 2.0, "text": "invertido"},
+            {"start": 1.0, "end": 3.0, "text": "palabras", "words": [
+                {"word": "palabras", "start": None, "end": None},
+                {"word": "rotas", "start": "x", "end": 2.5},
+                {"word": "fin", "start": 2.5, "end": 2.5}]},
+            {"start": 4.0, "end": 5.0, "text": ""},
+        ]}
+        cues = st.build_cues(transcript, duration_s=20.0)
+        self.assertEqual(cues, [
+            {"start": 0.0, "end": 0.8, "text": "sin tiempos"},
+            {"start": 0.8, "end": 1.0, "text": "malos"},
+            {"start": 1.0, "end": 3.0, "text": "palabras rotas fin"},
+            {"start": 5.0, "end": 5.8, "text": "invertido"},
+        ])
+        self.assertWellFormed(cues, 20.0)
+        self.assertEqual(text_words(cues),
+                         ["sin", "tiempos", "malos", "palabras", "rotas", "fin", "invertido"])
+
+    def test_numeric_strings_are_accepted_as_times(self):
+        transcript = make_transcript(
+            seg("1.0", "2.0", "hola", [("hola", "1.0", "2.0")]))
+        self.assertEqual(st.build_cues(transcript, duration_s=5.0),
+                         [{"start": 1.0, "end": 2.0, "text": "hola"}])
+
+    def test_build_cues_does_not_mutate_the_transcript(self):
+        transcript = make_transcript(
+            seg(0.0, 1.0, "hola mundo", [("hola", 0.0, 0.4), ("mundo", 0.4, 1.0)]),
+            seg(5.0, 6.0, "fuera"),
+        )
+        original = copy.deepcopy(transcript)
+        st.build_cues(transcript, offset_s=2.5,
+                      ranges=[(2.5, 4.0), (7.0, 8.5)], duration_s=3.0)
+        self.assertEqual(transcript, original)
+
+    def test_out_of_range_cues_are_dropped(self):
+        transcript = make_transcript(
+            seg(0.0, 1.0, "entra", [("entra", 0.0, 1.0)]),
+            seg(9.0, 10.0, "fuera", [("fuera", 9.0, 10.0)]),
+        )
+        self.assertEqual(st.build_cues(transcript, duration_s=2.0),
+                         [{"start": 0.0, "end": 1.0, "text": "entra"}])
+
+    def test_natural_target_is_the_shifted_transcript_end(self):
+        transcript = make_transcript(
+            seg(1.0, 2.5, "hola", [("hola", 1.0, 2.5)]))
+        self.assertEqual(st.timeline_duration(transcript), 2.5)
+        self.assertEqual(st.timeline_duration(transcript, offset_s=1.0), 3.5)
+        self.assertEqual(st.build_cues(transcript),
+                         [{"start": 1.0, "end": 2.5, "text": "hola"}])
+        self.assertEqual(st.build_cues(transcript, offset_s=1.0),
+                         [{"start": 2.0, "end": 3.5, "text": "hola"}])
+
+    def test_cue_times_are_rounded_to_milliseconds(self):
+        transcript = make_transcript(
+            seg(0.0, 1.0, "hola", [("hola", 0.1234, 0.9876)]))
+        cues = st.build_cues(transcript, duration_s=5.0)
+        self.assertEqual(cues, [{"start": 0.123, "end": 0.988, "text": "hola"}])
+        self.assertWellFormed(cues, 5.0)
+
+    def test_duration_s_validation(self):
+        transcript = make_transcript(seg(0.0, 1.0, "hola"))
+        for bad in (float("nan"), float("inf"), "abc", True):
+            with self.subTest(duration=bad):
+                with self.assertRaises(st.SubtitleError):
+                    st.build_cues(transcript, duration_s=bad)
+
+
+# --------------------------------------------------------------------------
+# SRT
+
+
+class SrtTests(CaptionCase):
+    def test_srt_exact_syntax_and_sorting(self):
+        cues = [
+            {"start": 1.5, "end": 2.0, "text": "segundo"},
+            {"start": 0.0, "end": 1.0, "text": "primero"},
+        ]
+        expected = ("1\n00:00:00,000 --> 00:00:01,000\nprimero\n\n"
+                    "2\n00:00:01,500 --> 00:00:02,000\nsegundo\n")
+        self.assertEqual(st.format_srt(cues), expected)
+        self.assertNotIn("\r", st.format_srt(cues))
+        self.assertTrue(st.format_srt(cues).endswith("\n"))
+
+    def test_srt_hours_and_milliseconds(self):
+        text = st.format_srt([{"start": 3661.007, "end": 3723.999, "text": "tarde"}])
+        self.assertIn("01:01:01,007 --> 01:02:03,999", text)
+        block = parse_srt(text)[0]
+        self.assertEqual((srt_ms(block["start"]), srt_ms(block["end"])),
+                         (3661007, 3723999))
+
+    def test_srt_rounds_times_to_nearest_millisecond(self):
+        text = st.format_srt([{"start": 1.2346, "end": 2.3454, "text": "x"}])
+        self.assertIn("00:00:01,235 --> 00:00:02,345", text)
+
+    def test_srt_wraps_to_style_lines_without_changing_words(self):
+        cue = {"start": 0.0, "end": 2.0,
+               "text": "uno dos tres cuatro cinco seis siete ocho"}
+        text = st.format_srt([cue], style={"max_line_chars": 12, "max_lines": 2})
+        rows = parse_srt(text)[0]["text"].split("\n")
+        self.assertEqual(rows, ["uno dos tres", "cuatro cinco seis siete ocho"])
+        self.assertEqual(" ".join(rows).split(), cue["text"].split())
+
+    def test_srt_uses_the_32_column_default_wrap(self):
+        first = "a" * 31
+        second = "b" * 30
+        text = st.format_srt([{"start": 0.0, "end": 2.0,
+                               "text": first + " " + second}])
+        self.assertEqual(parse_srt(text)[0]["text"].split("\n"), [first, second])
+
+    def test_srt_empty_is_empty_string(self):
+        self.assertEqual(st.format_srt([]), "")
+        self.assertEqual(st.format_srt(None), "")
+
+    def test_srt_skips_invalid_cues_and_clamps_negative_start(self):
+        cues = [
+            {"start": 2.0, "end": 1.0, "text": "zero"},
+            {"start": "x", "end": 2.0, "text": "bad"},
+            {"start": 0.0, "end": 1.0, "text": "   "},
+            {"start": -1.0, "end": 0.5, "text": "minus"},
+            "junk",
+        ]
+        blocks = parse_srt(st.format_srt(cues))
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["index"], 1)
+        self.assertEqual(blocks[0]["text"], "minus")
+        self.assertEqual((blocks[0]["start"], blocks[0]["end"]),
+                         ("00:00:00,000", "00:00:00,500"))
+
+    def test_srt_round_trips_cue_times_and_order(self):
+        cues = [
+            {"start": 3.0, "end": 4.0, "text": "tercero"},
+            {"start": 0.0, "end": 1.25, "text": "primero"},
+            {"start": 2.0, "end": 2.5, "text": "segundo"},
+        ]
+        blocks = parse_srt(st.format_srt(cues))
+        self.assertEqual([block["index"] for block in blocks], [1, 2, 3])
+        self.assertEqual([block["text"] for block in blocks],
+                         ["primero", "segundo", "tercero"])
+        self.assertEqual([(srt_ms(block["start"]), srt_ms(block["end"]))
+                          for block in blocks],
+                         [(0, 1250), (2000, 2500), (3000, 4000)])
+
+
+# --------------------------------------------------------------------------
+# VTT
+
+
+class VttTests(CaptionCase):
+    def test_vtt_exact_output(self):
+        cues = [
+            {"start": 1.5, "end": 2.0, "text": "segundo"},
+            {"start": 0.0, "end": 1.25, "text": "primero"},
+        ]
+        expected = ("WEBVTT\n\n00:00:00.000 --> 00:00:01.250\nprimero\n\n"
+                    "00:00:01.500 --> 00:00:02.000\nsegundo\n")
+        self.assertEqual(st.format_vtt(cues), expected)
+        self.assertNotIn("\r", st.format_vtt(cues))
+
+    def test_vtt_empty_has_header_only(self):
+        self.assertEqual(st.format_vtt([]), "WEBVTT\n")
+        self.assertEqual(st.format_vtt(None), "WEBVTT\n")
+        self.assertEqual(parse_vtt("WEBVTT\n"), [])
+
+    def test_vtt_escapes_cue_text_markup(self):
+        original = "A < B & C > D --> E"
+        text = st.format_vtt([{"start": 0.0, "end": 1.0, "text": original}])
+        self.assertIn("A &lt; B &amp; C &gt; D --&gt; E", text)
+        payload = parse_vtt(text)[0]["text"]
+        self.assertNotIn("-->", payload)
+        self.assertEqual(html.unescape(payload), original)
+
+    def test_vtt_sorted_hours_and_wrapping(self):
+        text = st.format_vtt([
+            {"start": 3661.007, "end": 3723.999, "text": "tarde"},
+            {"start": 0.0, "end": 1.0, "text": "primero"},
+        ])
+        blocks = parse_vtt(text)
+        self.assertEqual([(block["start"], block["end"]) for block in blocks], [
+            ("00:00:00.000", "00:00:01.000"),
+            ("01:01:01.007", "01:02:03.999"),
+        ])
+        self.assertEqual([block["text"] for block in blocks], ["primero", "tarde"])
+
+        wrapped = st.format_vtt(
+            [{"start": 0.0, "end": 1.0,
+              "text": "uno dos tres cuatro cinco seis siete ocho"}],
+            style={"max_line_chars": 12, "max_lines": 2})
+        rows = parse_vtt(wrapped)[0]["text"].split("\n")
+        self.assertEqual(rows, ["uno dos tres", "cuatro cinco seis siete ocho"])
+        self.assertEqual(" ".join(rows).split(),
+                         "uno dos tres cuatro cinco seis siete ocho".split())
+
+    def test_vtt_clamps_negative_start(self):
+        blocks = parse_vtt(st.format_vtt(
+            [{"start": -2.0, "end": 0.5, "text": "menos"}]))
+        self.assertEqual([(block["start"], block["end"]) for block in blocks],
+                         [("00:00:00.000", "00:00:00.500")])
+
+
+# --------------------------------------------------------------------------
+# ASS
+
+
+class AssTests(CaptionCase):
+    STYLE_FIELD_NAMES = [
+        "Name", "Fontname", "Fontsize", "PrimaryColour", "SecondaryColour",
+        "OutlineColour", "BackColour", "Bold", "Italic", "Underline",
+        "StrikeOut", "ScaleX", "ScaleY", "Spacing", "Angle", "BorderStyle",
+        "Outline", "Shadow", "Alignment", "MarginL", "MarginR", "MarginV",
+        "Encoding",
+    ]
+
+    def style_lookup(self, ass):
+        style_line = next(line for line in ass.splitlines() if line.startswith("Style: "))
+        fields = style_line[len("Style: "):].split(",")
+        self.assertEqual(len(fields), len(self.STYLE_FIELD_NAMES))
+        return dict(zip(self.STYLE_FIELD_NAMES, fields))
+
+    def test_ass_header_and_default_style(self):
+        ass = st.format_ass([])
+        self.assertTrue(ass.startswith("[Script Info]\n"))
+        self.assertTrue(ass.endswith("\n"))
+        for expected in ("ScriptType: v4.00+\n", "WrapStyle: 2\n",
+                         "PlayResX: 1080\n", "PlayResY: 1920\n",
+                         "[V4+ Styles]\n", "[Events]\n"):
+            self.assertIn(expected, ass)
+        self.assertEqual(ass_dialogues(ass), [])
+        format_line = next(line for line in ass.splitlines()
+                           if line.startswith("Format: Name, Fontname"))
+        self.assertEqual(format_line[len("Format: "):].split(", "),
+                         self.STYLE_FIELD_NAMES)
+        lookup = self.style_lookup(ass)
+        self.assertEqual(lookup, {
+            "Name": "Default",
+            "Fontname": "DejaVu Sans",
+            "Fontsize": "48",
+            "PrimaryColour": "&H00FFFFFF",
+            "SecondaryColour": "&H00FFFFFF",
+            "OutlineColour": "&H00000000",
+            "BackColour": "&H80000000",
+            "Bold": "-1",
+            "Italic": "0",
+            "Underline": "0",
+            "StrikeOut": "0",
+            "ScaleX": "100",
+            "ScaleY": "100",
+            "Spacing": "0",
+            "Angle": "0",
+            "BorderStyle": "1",
+            "Outline": "3",
+            "Shadow": "1",
+            "Alignment": "2",
+            "MarginL": "70",
+            "MarginR": "70",
+            "MarginV": "220",
+            "Encoding": "1",
+        })
+
+    def test_ass_custom_style_and_resolution(self):
+        style = {
+            "font": "Arial", "font_size": 64, "bold": False,
+            "primary_color": "#00FF00", "outline_color": "#FF0000",
+            "outline": 2, "shadow": 0, "margin_l": 10, "margin_r": 20,
+            "margin_v": 30, "alignment": 8,
+        }
+        ass = st.format_ass([], style=style, width=720, height=1280)
+        self.assertIn("PlayResX: 720\n", ass)
+        self.assertIn("PlayResY: 1280\n", ass)
+        lookup = self.style_lookup(ass)
+        self.assertEqual(lookup["Fontname"], "Arial")
+        self.assertEqual(lookup["Fontsize"], "64")
+        self.assertEqual(lookup["PrimaryColour"], "&H0000FF00")
+        self.assertEqual(lookup["OutlineColour"], "&H000000FF")
+        self.assertEqual(lookup["Bold"], "0")
+        self.assertEqual(lookup["Outline"], "2")
+        self.assertEqual(lookup["Shadow"], "0")
+        self.assertEqual(lookup["Alignment"], "8")
+        self.assertEqual((lookup["MarginL"], lookup["MarginR"], lookup["MarginV"]),
+                         ("10", "20", "30"))
+
+    def test_ass_times_sorting_and_field_layout(self):
+        cues = [
+            {"start": 2.0, "end": 3.0, "text": "con, coma"},
+            {"start": 0.0, "end": 1.239, "text": "primero"},
+            {"start": 3723.0, "end": 3723.5, "text": "tarde"},
+        ]
+        rows = ass_dialogues(st.format_ass(cues))
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(len(row), 10)
+            self.assertEqual(row[0], "0")
+            self.assertEqual(row[3], "Default")
+            self.assertEqual(row[4], "")
+        self.assertEqual([row[1] for row in rows],
+                         ["0:00:00.00", "0:00:02.00", "1:02:03.00"])
+        self.assertEqual([row[2] for row in rows],
+                         ["0:00:01.24", "0:00:03.00", "1:02:03.50"])
+        self.assertEqual([row[9] for row in rows],
+                         ["primero", "con, coma", "tarde"])
+        self.assertEqual(ass_cs(rows[2][1]), 372300)
+
+    def test_ass_centisecond_rounding(self):
+        rows = ass_dialogues(st.format_ass(
+            [{"start": 1.234, "end": 2.005, "text": "x"}]))
+        self.assertEqual((rows[0][1], rows[0][2]), ("0:00:01.23", "0:00:02.01"))
+
+    def test_ass_wraps_to_at_most_two_lines(self):
+        cue = {"start": 0.0, "end": 1.0,
+               "text": "uno dos tres cuatro cinco seis siete ocho"}
+        style = {"max_line_chars": 12, "max_lines": 2}
+        rows = ass_dialogues(st.format_ass([cue], style=style))
+        lines = rows[0][9].split("\\N")
+        self.assertEqual(lines, ["uno dos tres", "cuatro cinco seis siete ocho"])
+        self.assertEqual(" ".join(lines).split(), cue["text"].split())
+
+        first = "a" * 31
+        second = "b" * 30
+        rows = ass_dialogues(st.format_ass(
+            [{"start": 0.0, "end": 2.0, "text": first + " " + second}]))
+        self.assertEqual(rows[0][9].split("\\N"), [first, second])
+
+    def test_ass_escapes_braces_and_backslashes(self):
+        text = "Hola {mundo} a\\b y \\N literal"
+        rows = ass_dialogues(st.format_ass(
+            [{"start": 0.0, "end": 1.0, "text": text}]))
+        payload = rows[0][9]
+        self.assertEqual(payload, "Hola \\{mundo\\} a\\\\b y \\\\N literal")
+        self.assertEqual(payload.replace("\\{", "").replace("\\}", "").count("{"), 0)
+        self.assertEqual(payload.replace("\\{", "").replace("\\}", "").count("}"), 0)
+
+    def test_ass_duration_clips_cues(self):
+        cues = [
+            {"start": 0.0, "end": 1.0, "text": "uno"},
+            {"start": 2.0, "end": 2.5, "text": "dos"},
+            {"start": 3.0, "end": 4.0, "text": "tres"},
+        ]
+        rows = ass_dialogues(st.format_ass(cues, duration_s=3.5))
+        self.assertEqual([(row[1], row[2], row[9]) for row in rows], [
+            ("0:00:00.00", "0:00:01.00", "uno"),
+            ("0:00:02.00", "0:00:02.50", "dos"),
+            ("0:00:03.00", "0:00:03.50", "tres"),
+        ])
+        rows = ass_dialogues(st.format_ass(cues, duration_s=2.5))
+        self.assertEqual([row[9] for row in rows], ["uno", "dos"])
+        self.assertEqual(rows[-1][2], "0:00:02.50")
+        rows = ass_dialogues(st.format_ass(cues, duration_s=2.0))
+        self.assertEqual([row[9] for row in rows], ["uno"])
+
+    def test_ass_drops_a_cue_that_collapses_at_centisecond_precision(self):
+        self.assertEqual(ass_dialogues(st.format_ass(
+            [{"start": 1.000, "end": 1.004, "text": "diminuto"}])), [])
+        rows = ass_dialogues(st.format_ass(
+            [{"start": 1.000, "end": 1.005, "text": "ok"}]))
+        self.assertEqual((rows[0][1], rows[0][2]), ("0:00:01.00", "0:00:01.01"))
+
+    def test_ass_skips_bad_cues(self):
+        rows = ass_dialogues(st.format_ass([
+            {"start": 2.0, "end": 1.0, "text": "zero"},
+            {"start": "oops", "end": 2.0, "text": "bad"},
+            {"start": 0.0, "end": 1.0, "text": "   "},
+            {"start": -1.0, "end": 0.5, "text": "minus"},
+            "junk",
+        ]))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0][1], rows[0][2], rows[0][9]),
+                         ("0:00:00.00", "0:00:00.50", "minus"))
+
+    def test_ass_wrap_overflow_never_loses_words(self):
+        # A non-builder cue long enough to need four lines: the formatter keeps
+        # the two-line cap by merging the overflow into the last line.
+        cue = {"start": 0.0, "end": 1.0,
+               "text": "uno dos tres cuatro cinco seis siete ocho nueve diez"}
+        rows = ass_dialogues(st.format_ass(
+            [cue], style={"max_line_chars": 10, "max_lines": 2}))
+        lines = rows[0][9].split("\\N")
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(" ".join(lines).split(), cue["text"].split())
+
+
+# --------------------------------------------------------------------------
+# writers
+
+
+class WriterTests(CaptionCase):
+    def setUp(self):
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        self.out = handle.name
+        self.cues = [
+            {"start": 0.0, "end": 1.5, "text": "Hola mundo"},
+            {"start": 2.0, "end": 3.0, "text": "Segunda frase"},
+        ]
+
+    def test_write_sidecars_names_paths_and_contents(self):
+        paths = st.write_sidecars(self.cues, self.out)
+        self.assertEqual(set(paths), {"srt", "vtt"})
+        self.assertEqual(paths["srt"], os.path.join(self.out, "captions.es.srt"))
+        self.assertEqual(paths["vtt"], os.path.join(self.out, "captions.es.vtt"))
+        for path in paths.values():
+            self.assertTrue(os.path.isfile(path))
+        srt_bytes = read_bytes(paths["srt"])
+        self.assertNotIn(b"\r", srt_bytes)
+        self.assertTrue(srt_bytes.startswith(b"1\n"))
+        self.assertTrue(srt_bytes.endswith(b"\n"))
+        self.assertEqual(srt_bytes.decode("utf-8"), st.format_srt(self.cues))
+        self.assertEqual(read_text(paths["vtt"]), st.format_vtt(self.cues))
+        self.assertTrue(read_text(paths["vtt"]).startswith("WEBVTT\n\n"))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "captions.ass")))
+
+    def test_write_caption_files_optional_ass(self):
+        paths = st.write_caption_files(self.cues, self.out, want_ass=False)
+        self.assertEqual(set(paths), {"srt", "vtt"})
+        self.assertFalse(os.path.exists(os.path.join(self.out, "captions.ass")))
+
+        paths = st.write_caption_files(self.cues, self.out, want_ass=True)
+        self.assertEqual(set(paths), {"srt", "vtt", "ass"})
+        self.assertEqual(paths["ass"], os.path.join(self.out, "captions.ass"))
+        self.assertEqual(read_text(paths["ass"]), st.format_ass(self.cues))
+        self.assertTrue(paths["ass"].endswith("captions.ass"))
+
+    def test_language_token_in_sidecar_names_and_validation(self):
+        paths = st.write_sidecars(self.cues, self.out, language="es-MX")
+        self.assertEqual(os.path.basename(paths["srt"]), "captions.es-MX.srt")
+        self.assertEqual(os.path.basename(paths["vtt"]), "captions.es-MX.vtt")
+        ass_paths = st.write_caption_files(self.cues, self.out, language="es-MX",
+                                           want_ass=True)
+        self.assertEqual(os.path.basename(ass_paths["ass"]), "captions.ass")
+
+        bad_dir = os.path.join(self.out, "bad-language")
+        for bad in ("../evil", "es/mx", "es mx", "", "es.srt", "..", None, 5):
+            with self.subTest(language=bad):
+                with self.assertRaises(st.SubtitleError):
+                    st.write_sidecars(self.cues, bad_dir, language=bad)
+        self.assertFalse(os.path.exists(bad_dir))
+
+    def test_writer_clips_to_duration(self):
+        cues = [
+            {"start": 0.0, "end": 1.5, "text": "uno"},
+            {"start": 1.5, "end": 4.0, "text": "dos"},
+        ]
+        paths = st.write_caption_files(cues, self.out, duration_s=2.0, want_ass=True)
+        srt = read_text(paths["srt"])
+        self.assertIn("00:00:01,500 --> 00:00:02,000", srt)
+        self.assertNotIn("00:00:04,000", srt)
+        rows = ass_dialogues(read_text(paths["ass"]))
+        self.assertEqual(rows[-1][2], "0:00:02.00")
+        self.assertEqual(len(rows), 2)
+
+        # A cue whose start is exactly at the bound has no display time left.
+        paths = st.write_sidecars(cues, os.path.join(self.out, "half"),
+                                  duration_s=1.5)
+        blocks = parse_srt(read_text(paths["srt"]))
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["text"], "uno")
+
+    def test_writer_empty_cues_and_nested_out_dir(self):
+        nested = os.path.join(self.out, "a", "b")
+        paths = st.write_caption_files([], nested, want_ass=True)
+        self.assertTrue(os.path.isdir(nested))
+        self.assertEqual(read_text(paths["srt"]), "")
+        self.assertEqual(read_text(paths["vtt"]), "WEBVTT\n")
+        self.assertIn("[Events]", read_text(paths["ass"]))
+        self.assertTrue(all(os.path.isfile(path) for path in paths.values()))
+
+    def test_writing_is_deterministic(self):
+        first = st.write_caption_files(self.cues, os.path.join(self.out, "one"),
+                                       want_ass=True)
+        second = st.write_caption_files(self.cues, os.path.join(self.out, "two"),
+                                        want_ass=True)
+        self.assertEqual(set(first), set(second))
+        for key in first:
+            self.assertEqual(read_bytes(first[key]), read_bytes(second[key]))
+            self.assertNotIn(b"\r", read_bytes(first[key]))
+
+    def test_writer_accepts_generator_of_cues(self):
+        paths = st.write_sidecars((cue for cue in self.cues), self.out)
+        self.assertEqual(read_text(paths["srt"]), st.format_srt(self.cues))
+
+
+# --------------------------------------------------------------------------
+# command line
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        self.tmp = handle.name
+        self.transcript = {
+            "schema": "coreback.transcript/v1",
+            "language": "es",
+            "segments": [
+                {"start": 0.0, "end": 1.0, "text": "hola",
+                 "words": [{"word": "hola", "start": 0.0, "end": 1.0}]},
+                {"start": 3.0, "end": 4.0, "text": "mundo",
+                 "words": [{"word": "mundo", "start": 3.0, "end": 4.0}]},
+            ],
+        }
+        self.transcript_path = os.path.join(self.tmp, "transcript.json")
+        with open(self.transcript_path, "w", encoding="utf-8") as handle:
+            json.dump(self.transcript, handle, ensure_ascii=False)
+
+    def run_cli(self, *args, cwd=None):
+        return subprocess.run(
+            [sys.executable, os.path.join(PROJECT_DIR, "subtitles.py")] + list(args),
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=cwd or PROJECT_DIR)
+
+    def test_cli_writes_sidecars_and_prints_one_json_summary(self):
+        out = os.path.join(self.tmp, "out")
+        result = self.run_cli("--transcript", self.transcript_path,
+                              "--offset", "40.441", "--ranges", "40.941-44.0",
+                              "--out-dir", out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        summary = json.loads(lines[0])
+        expected = st.build_cues(self.transcript, offset_s=40.441,
+                                 ranges=[(40.941, 44.0)])
+        self.assertEqual(summary["tool"], st.TOOL)
+        self.assertEqual(summary["language"], "es")
+        self.assertEqual(summary["cue_count"], 2)
+        self.assertEqual(summary["cue_count"], len(expected))
+        self.assertEqual(summary["duration_s"],
+                         st.timeline_duration(self.transcript, offset_s=40.441,
+                                              ranges=[(40.941, 44.0)]))
+        self.assertEqual(summary["first_cue_s"], expected[0]["start"])
+        self.assertEqual(summary["last_cue_end_s"], expected[-1]["end"])
+        self.assertEqual(summary["files"], {
+            "srt": os.path.join(out, "captions.es.srt"),
+            "vtt": os.path.join(out, "captions.es.vtt"),
+        })
+        self.assertEqual(read_text(summary["files"]["srt"]), st.format_srt(expected))
+        self.assertEqual(read_text(summary["files"]["vtt"]), st.format_vtt(expected))
+        self.assertFalse(os.path.exists(os.path.join(out, "captions.ass")))
+
+    def test_cli_ass_style_file_report_and_hashes(self):
+        style = {"max_line_chars": 12, "max_lines": 2, "bold": False, "font_size": 40}
+        style_path = os.path.join(self.tmp, "style.json")
+        with open(style_path, "w", encoding="utf-8") as handle:
+            json.dump(style, handle)
+        out = os.path.join(self.tmp, "out")
+        report = os.path.join(self.tmp, "report.json")
+        result = self.run_cli("--transcript", self.transcript_path,
+                              "--duration", "6.0", "--out-dir", out,
+                              "--language", "es-MX", "--ass",
+                              "--style", style_path, "--report", report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout.strip())
+        self.assertEqual(set(summary["files"]), {"srt", "vtt", "ass"})
+        self.assertEqual(os.path.basename(summary["files"]["ass"]), "captions.ass")
+        self.assertEqual(os.path.basename(summary["files"]["srt"]), "captions.es-MX.srt")
+        self.assertEqual(summary["report"], report)
+        self.assertEqual(summary["cue_count"], 2)
+
+        with open(report, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertEqual(doc["schema"], "viditor.caption-report/v1")
+        self.assertEqual(doc["tool"], st.TOOL)
+        self.assertEqual(doc["language"], "es-MX")
+        self.assertEqual(doc["offset_s"], 0.0)
+        self.assertIsNone(doc["ranges"])
+        self.assertEqual(doc["target_duration_s"], 6.0)
+        self.assertEqual(doc["cue_count"], 2)
+        self.assertEqual(set(doc["checks"]),
+                         {"cues_positive", "cues_sorted", "cues_non_overlapping",
+                          "cues_within_duration", "all_ok"})
+        self.assertTrue(doc["checks"]["all_ok"], doc["checks"])
+        self.assertEqual(doc["style"]["font_size"], 40.0)
+        self.assertFalse(doc["style"]["bold"])
+        self.assertEqual(doc["cues"],
+                         st.build_cues(self.transcript, duration_s=6.0, style=style))
+        self.assertEqual(doc["transcript_sha256"],
+                         hashlib.sha256(read_bytes(self.transcript_path)).hexdigest())
+        self.assertEqual(set(doc["files"]), {"srt", "vtt", "ass"})
+        for key, entry in doc["files"].items():
+            path = summary["files"][key]
+            data = read_bytes(path)
+            self.assertEqual(entry["path"], path)
+            self.assertEqual(entry["size_bytes"], len(data))
+            self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
+        ass = read_text(summary["files"]["ass"])
+        self.assertIn("Style: Default,DejaVu Sans,40,", ass)
+        # the custom bold:false and font_size:40 really reach the ASS style
+        style_line = next(line for line in ass.splitlines() if line.startswith("Style: "))
+        fields = style_line[len("Style: "):].split(",")
+        names = next(line for line in ass.splitlines()
+                     if line.startswith("Format: Name, Fontname"))[len("Format: "):].split(", ")
+        lookup = dict(zip(names, fields))
+        self.assertEqual(lookup["Fontname"], "DejaVu Sans")
+        self.assertEqual(lookup["Fontsize"], "40")
+        self.assertEqual(lookup["Bold"], "0")
+        self.assertEqual(lookup["PrimaryColour"], "&H00FFFFFF")
+
+    def test_cli_inline_style_json(self):
+        style = {"min_cue_duration_s": 3.0}
+        out = os.path.join(self.tmp, "inline")
+        result = self.run_cli("--transcript", self.transcript_path,
+                              "--duration", "6", "--out-dir", out,
+                              "--style", '{"min_cue_duration_s": 3.0}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout.strip())
+        expected = st.build_cues(self.transcript, duration_s=6.0, style=style)
+        self.assertEqual(expected, [
+            {"start": 0.0, "end": 3.0, "text": "hola"},
+            {"start": 3.0, "end": 6.0, "text": "mundo"},
+        ])
+        self.assertEqual(summary["cue_count"], 2)
+        self.assertEqual(summary["last_cue_end_s"], 6.0)
+        self.assertEqual(read_text(summary["files"]["srt"]),
+                         st.format_srt(expected, style=style))
+
+    def test_cli_default_out_dir_is_the_current_directory(self):
+        work = os.path.join(self.tmp, "cwd")
+        os.makedirs(work)
+        result = self.run_cli("--transcript", self.transcript_path,
+                              "--duration", "6", cwd=work)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout.strip())
+        self.assertEqual(summary["files"]["srt"],
+                         os.path.join(".", "captions.es.srt"))
+        self.assertTrue(os.path.isfile(os.path.join(work, "captions.es.srt")))
+        self.assertTrue(os.path.isfile(os.path.join(work, "captions.es.vtt")))
+
+    def test_cli_empty_transcript_succeeds_with_zero_cues(self):
+        path = os.path.join(self.tmp, "empty.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"segments": []}, handle)
+        out = os.path.join(self.tmp, "empty-out")
+        result = self.run_cli("--transcript", path, "--out-dir", out, "--ass")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout.strip())
+        self.assertEqual(summary["cue_count"], 0)
+        self.assertIsNone(summary["first_cue_s"])
+        self.assertIsNone(summary["last_cue_end_s"])
+        self.assertEqual(summary["duration_s"], 0.0)
+        self.assertEqual(read_text(summary["files"]["srt"]), "")
+        self.assertEqual(read_text(summary["files"]["vtt"]), "WEBVTT\n")
+        self.assertEqual(read_text(summary["files"]["ass"]), st.format_ass([]))
+
+    def test_cli_bad_inputs_exit_2_without_writing(self):
+        out = os.path.join(self.tmp, "badout")
+        cases = [
+            ("--transcript", os.path.join(self.tmp, "missing.json"), "--out-dir", out),
+            ("--transcript", self.transcript_path, "--ranges", "abc", "--out-dir", out),
+            ("--transcript", self.transcript_path, "--ranges", "5-2", "--out-dir", out),
+            ("--transcript", self.transcript_path,
+             "--style", os.path.join(self.tmp, "missing-style.json"), "--out-dir", out),
+            ("--transcript", self.transcript_path, "--style", "{not json}",
+             "--out-dir", out),
+            ("--transcript", self.transcript_path, "--language", "../evil",
+             "--out-dir", out),
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("error:", result.stderr)
+                self.assertEqual(result.stdout.strip(), "")
+        self.assertFalse(os.path.exists(out))
+
+    def test_cli_range_report_fields(self):
+        out = os.path.join(self.tmp, "rout")
+        report = os.path.join(self.tmp, "r.json")
+        result = self.run_cli("--transcript", self.transcript_path,
+                              "--offset", "40.441", "--ranges", "40.941-44.0",
+                              "--out-dir", out, "--report", report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(report, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertEqual(doc["ranges"], [{"in_s": 40.941, "out_s": 44.0}])
+        self.assertEqual(doc["offset_s"], 40.441)
+        self.assertEqual(doc["target_duration_s"], 3.059)
+        self.assertTrue(doc["checks"]["all_ok"], doc["checks"])
+        self.assertEqual(doc["transcript_sha256"],
+                         hashlib.sha256(read_bytes(self.transcript_path)).hexdigest())
+        self.assertEqual(doc["files"]["srt"]["path"],
+                         os.path.join(out, "captions.es.srt"))
+        self.assertEqual([(cue["start"], cue["end"]) for cue in doc["cues"]],
+                         [(0.0, 0.8), (2.5, 3.059)])
+
+
+# --------------------------------------------------------------------------
+# the real B04 excerpt (skipped when the local temp fixture is absent)
+
+
+@unittest.skipUnless(os.path.isfile(REAL_TRANSCRIPT),
+                     "real B04 voice transcript fixture is not present")
+class RealTranscriptTests(unittest.TestCase):
+    OFFSET = 40.441
+    RANGE = (379.441, 411.841)
+    DURATION = 32.4
+
+    @classmethod
+    def setUpClass(cls):
+        cls.transcript = st.load_transcript(REAL_TRANSCRIPT)
+        cls.cues = st.build_cues(cls.transcript, offset_s=cls.OFFSET,
+                                 ranges=[{"in_s": cls.RANGE[0],
+                                          "out_s": cls.RANGE[1]}],
+                                 duration_s=cls.DURATION)
+
+    def test_b04_shape_and_cue_count_match_the_design_example(self):
+        self.assertEqual(self.transcript.get("schema"), "coreback.transcript/v1")
+        self.assertEqual(len(self.cues), 11)
+        for cue in self.cues:
+            self.assertGreater(cue["end"], cue["start"])
+            self.assertGreaterEqual(cue["start"], 0.0)
+            self.assertLessEqual(cue["end"], self.DURATION)
+            self.assertLessEqual(len(cue["text"]), 62)
+            self.assertLessEqual(round(cue["end"] - cue["start"], 3), 5.0)
+        for earlier, later in zip(self.cues, self.cues[1:]):
+            self.assertLessEqual(earlier["end"], later["start"])
+        self.assertEqual(self.cues[0], {
+            "start": 0.24, "end": 2.8, "text": "Bueno, la mujer logró hacer"})
+        self.assertEqual(self.cues[-1], {
+            "start": 30.51, "end": 32.13,
+            "text": "Y que tienen poco o no lo control..."})
+
+    def test_b04_preserves_every_asr_word_in_the_range(self):
+        selected = []
+        for segment in self.transcript["segments"]:
+            start = segment["start"] + self.OFFSET
+            end = segment["end"] + self.OFFSET
+            if end > self.RANGE[0] and start < self.RANGE[1]:
+                selected.extend(word["word"].strip() for word in segment["words"])
+        spoken = [word for word in selected if word]
+        out_words = text_words(self.cues)
+        self.assertEqual(out_words, spoken)
+        self.assertEqual(len(spoken), 71)
+        joined = " ".join(out_words)
+        for token in ("espectáculo", "esposo", "situación", "control..."):
+            self.assertIn(token, joined)
+
+    def test_b04_sidecars_and_ass_are_consistent_with_the_cues(self):
+        with tempfile.TemporaryDirectory() as out:
+            paths = st.write_caption_files(self.cues, out, language="es",
+                                           want_ass=True, duration_s=self.DURATION)
+            srt = read_text(paths["srt"])
+            vtt = read_text(paths["vtt"])
+            ass = read_text(paths["ass"])
+            self.assertNotIn("\r", srt + vtt + ass)
+
+            srt_blocks = parse_srt(srt)
+            self.assertEqual(len(srt_blocks), 11)
+            self.assertEqual([block["index"] for block in srt_blocks],
+                             list(range(1, 12)))
+            vtt_blocks = parse_vtt(vtt)
+            self.assertEqual(len(vtt_blocks), 11)
+            rows = ass_dialogues(ass)
+            self.assertEqual(len(rows), 11)
+
+            for block, cue in zip(srt_blocks, self.cues):
+                start_ms = int(round(cue["start"] * 1000))
+                end_ms = int(round(cue["end"] * 1000))
+                self.assertEqual(srt_ms(block["start"]), start_ms)
+                self.assertEqual(srt_ms(block["end"]), end_ms)
+                self.assertEqual(block["text"].split(), cue["text"].split())
+                lines = block["text"].split("\n")
+                self.assertLessEqual(len(lines), 2, cue)
+                self.assertTrue(all(len(line) <= 32 for line in lines), lines)
+            for block, cue in zip(vtt_blocks, self.cues):
+                self.assertEqual(vtt_ms(block["start"]),
+                                 int(round(cue["start"] * 1000)))
+                self.assertEqual(vtt_ms(block["end"]),
+                                 int(round(cue["end"] * 1000)))
+                self.assertEqual(block["text"].split(), cue["text"].split())
+            for row, cue in zip(rows, self.cues):
+                start_ms = int(round(cue["start"] * 1000))
+                end_ms = int(round(cue["end"] * 1000))
+                self.assertEqual(ass_cs(row[1]), (start_ms + 5) // 10)
+                self.assertEqual(ass_cs(row[2]), (end_ms + 5) // 10)
+                self.assertEqual(row[3], "Default")
+                lines = row[9].split("\\N")
+                self.assertEqual(" ".join(lines).split(), cue["text"].split())
+                self.assertLessEqual(len(lines), 2, cue)
+                self.assertTrue(all(len(line) <= 32 for line in lines), lines)
+
+    def test_full_transcript_builds_clean_cues_without_changing_a_word(self):
+        cues = st.build_cues(self.transcript, offset_s=self.OFFSET)
+        self.assertGreater(len(cues), 150)
+        previous_end = 0.0
+        for cue in cues:
+            self.assertGreater(cue["end"], cue["start"])
+            self.assertGreaterEqual(cue["start"], previous_end - 1e-9)
+            self.assertLessEqual(cue["end"], 667.151 + 1e-9)
+            self.assertLessEqual(len(cue["text"]), 62, cue["text"])
+            self.assertLessEqual(round(cue["end"] - cue["start"], 3), 5.0, cue)
+            previous_end = cue["end"]
+        source = []
+        for segment in self.transcript["segments"]:
+            for word in segment.get("words") or []:
+                if word["word"].strip():
+                    source.append(word["word"].strip())
+        self.assertEqual(text_words(cues), source)
+        self.assertEqual(cues[0]["start"], 40.441)
+        self.assertEqual(cues[-1]["end"],
+                         st.timeline_duration(self.transcript, offset_s=self.OFFSET))
+        self.assertEqual(cues[-1]["end"], 667.151)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

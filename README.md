@@ -12,6 +12,10 @@ command line, without touching a video editor's UI.
 - **`treat.py`** renders an input-set *treatment*: a versioned look (3D LUT),
   dedicated-mic sync, full camera timeline and a high-quality working master +
   review proxy. It is a technical preparation, not an edit.
+- **`subtitles.py`** builds timed SRT/VTT/ASS captions from a transcript JSON,
+  a sync offset and optional edit ranges; no network, standard library only.
+- **`derive.py`** renders an editorial derivative from a ready working master:
+  ordered cuts, optional burned and/or sidecar captions, hashes and verification.
 - **`upload_youtube.py`** publishes it (private by default) with chapters.
 - **`mkvprobe.py`** reads duration/fps/resolution/rotation straight from the
   container: Matroska/WebM natively (no extra tool), MP4/MOV via `ffprobe`
@@ -79,6 +83,10 @@ only write time markers.
 python build_openshot.py [--edition FILE] [--out FILE] [--edl] [--no-mark] [--dry-run]
 python render.py         [--edition FILE] [--out FILE] [--crf 18] [--preset medium]
                          [--limit SECONDS] [--no-chapters] [--ffmpeg PATH] [--dry-run]
+python subtitles.py      --transcript transcript.json --offset 40.441 --duration 673.738
+                         --out-dir captions/ [--ranges "379.441-411.841"] [--ass]
+python derive.py         --recipe derivative.json --source working-1080p.mp4
+                         --transcript transcript.json --out-dir out/ [--dry-run]
 python upload_youtube.py [--video FILE] [--meta FILE] [--privacy private|unlisted|public]
                          [--token-file FILE] [--check] [--dry-run]
 python youtube_auth.py   --client-secret FILE [--project ID]
@@ -153,6 +161,8 @@ templates.
 ```sh
 python tests/test_viditor.py
 python tests/test_treat.py
+python tests/test_subtitles.py
+python tests/test_derive.py
 ```
 
 ## Treatments (input-set preparation)
@@ -201,6 +211,30 @@ The look registry lives in `looks/<id>/v<version>/` (`spec.json` + the exact
 is the look selected from the 2026-12-18 colour test
 (`D:\work\viditor-color-test-2004a9f36847`). Never mutate a look in place: a
 tweak is a new version and therefore a new treatment id.
+
+## Subtitles and derivatives
+
+Editorial work starts from the ready **working master**, never from raw or the
+review proxy. `subtitles.py` maps a `coreback.transcript/v1` JSON onto a target
+timeline with `t_video = t_transcript + offset`, clips/remaps cues across edit
+ranges, splits long cues at word timings and writes SRT, VTT and ASS. For the
+Crisp Cool master the source is the dedicated-mic transcript at `+40.441 s`;
+the ASR text is kept verbatim, including errors.
+
+`derive.py` consumes a `coreback.derivative/v1` recipe (contract and schema in
+`projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`): it verifies the working
+master's SHA-256/size/duration and the transcript's SHA-256, applies ordered
+`edit.ranges` with `trim`/`atrim` and `concat`, optionally burns `captions.ass`
+via libass, writes `video.mp4` plus `captions.<lang>.srt`/`.vtt`, and verifies
+dimensions, fps, frame count, duration, audio, BT.709 tags, faststart and cue
+bounds. `--dry-run` validates without writing; `--verify-only` rechecks an
+existing render; `--force` rerenders. A ready derivative is only one whose
+`result.json` has `verification.all_ok: true` and matching output hashes.
+
+The first real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
+§10: full-master Spanish sidecars and a 32.4 s B04 sample with burned captions.
+`render.py` and `edition.json` remain the older single-source editorial path;
+they do not enforce a working-master source or burn captions.
 
 ## Notes
 

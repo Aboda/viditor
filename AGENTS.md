@@ -27,6 +27,8 @@ mkvprobe.py ─ provides source metadata ─▶ render.py ─▶ <stem>.edition.
 | `build_openshot.py` | Builds the `.osp` + chapter files; owns shared `load_plan()` |
 | `render.py` | Renders the cut mp4 with ffmpeg; embeds chapters |
 | `treat.py` | Renders an input-set treatment: versioned look/LUT, dedicated-mic sync, full timeline, working master + review proxy + poster + result.json |
+| `subtitles.py` | Builds SRT/VTT/ASS caption cues from a transcript JSON + offset (+ optional cut ranges) and the `shorts_portrait_v1` style; shared by `derive.py` |
+| `derive.py` | Renders a `coreback.derivative/v1` recipe from a ready working master: cut ranges, optional burned/sidecar captions, result.json + verification |
 | `looks/<id>/v<version>/` | Versioned look registry: `spec.json` (parameters, post filters, pinned LUT SHA-256) + the exact `.cube` |
 | `upload_youtube.py` | Uploads via YouTube Data API v3 |
 | `youtube_auth.py` | One-time OAuth consent → `youtube_token.json` |
@@ -45,6 +47,19 @@ Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
   no cuts or captions. `render.py` stays the editorial renderer. A treatment
   recipe is `coreback.treatment/v1`; the record schema and the shared treatment
   id formula live in `projects/martha/docs/INPUT-SET-TREATMENT.md` §10.
+- **Derivatives start from the ready working master only.** `derive.py` takes
+  `coreback.derivative/v1` (schema and shared formula in
+  `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md` §4), verifies the working
+  source's and voice transcript's SHA-256, never re-applies a LUT and never
+  reads raw. Captions are the voice ASR text verbatim, shifted by the treatment
+  sync offset; no correction gate. A changed range/caption style/transcript adds
+  a new derivative id, never edits a previous one.
+- **Burn only via ASS, then verify.** `derive.py` writes `captions.ass` in the
+  out-dir and runs ffmpeg with that out-dir as cwd so libass needs only the bare
+  relative filename. After the render, check duration, frame count, dimensions,
+  fps, audio, BT.709/tv tags, faststart and cue bounds; `all_ok` requires all
+  checks. Pre-flight validation refusals write nothing; render/verification
+  failures write a failed result.json and exit nonzero.
 - **Looks are versioned and pinned.** `looks/<id>/v<version>/spec.json` + the
   `.cube`; the recipe pins `look.lut_sha256`, and `treat.py` refuses on any
   mismatch. Never edit a look in place.
@@ -166,12 +181,16 @@ that pair is what preserves audio on import.
 ```sh
 python tests/test_viditor.py
 python tests/test_treat.py
+python tests/test_subtitles.py
+python tests/test_derive.py
 python build_openshot.py --dry-run     # keep/cut plan
 python render.py --dry-run             # exact ffmpeg command
 python render.py --limit 12 --preset ultrafast --out _preview.mp4
 ffprobe -v error -show_chapters -show_entries format=duration -of default=noprint_wrappers=1 _preview.mp4
 python upload_youtube.py --dry-run     # metadata + chapters
 python upload_youtube.py --check       # account + channel
+python subtitles.py --transcript transcript.json --offset 40.441 --duration 673.738 --out-dir out/
+python derive.py --recipe derivative.json --source working-1080p.mp4 --transcript transcript.json --out-dir out/ --dry-run
 ```
 
 ## Machine-specific facts
