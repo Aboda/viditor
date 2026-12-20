@@ -1,0 +1,89 @@
+{
+  "schema": "viditor.look/v1",
+  "id": "crisp_cool",
+  "version": 1,
+  "title": "Crisp Cool",
+  "role": "modern, cool, high clarity",
+  "intent": "Clean, bright and slightly cool: stronger S-curve, crisp whites and clearer micro-contrast, with natural-to-slightly-cool skin. A modern YouTube/editorial treatment that makes the white background look clinical and bright.",
+  "lut": {
+    "file": "crisp_cool.cube",
+    "sha256": "c673b67394499ad4f55b55812b9ba18fb23cc50552d28b7c50fd175ca262da66",
+    "size_bytes": 7415023,
+    "format": "65x65x65 sRGB -> sRGB .cube (Adobe/FFmpeg), applied via lut3d interp=tetrahedral"
+  },
+  "post": [
+    "unsharp=5:5:0.6:5:5:0.0"
+  ],
+  "spec": {
+    "exposure_ev": 0.34,
+    "wb": [
+      0.994,
+      1.0,
+      1.01
+    ],
+    "curve": [
+      [
+        0.0,
+        0.006
+      ],
+      [
+        0.07,
+        0.072
+      ],
+      [
+        0.2,
+        0.205
+      ],
+      [
+        0.4,
+        0.435
+      ],
+      [
+        0.6,
+        0.68
+      ],
+      [
+        0.8,
+        0.865
+      ],
+      [
+        0.92,
+        0.955
+      ],
+      [
+        1.0,
+        0.995
+      ]
+    ],
+    "saturation": 1.02,
+    "hue_adjust": [
+      {
+        "center": 28,
+        "half_width": 20,
+        "sat": 0.97,
+        "hue": -1.0
+      },
+      {
+        "center": 355,
+        "half_width": 18,
+        "sat": 0.98
+      }
+    ],
+    "shadows_tint": [
+      0.0,
+      0.001,
+      0.005
+    ],
+    "highlights_tint": [
+      0.001,
+      0.001,
+      0.002
+    ]
+  },
+  "provenance": {
+    "source": "colour exercise 2026-12-18, D:\\work\\viditor-color-test-2004a9f36847\\luts\\crisp_cool.cube",
+    "chosen_by": "owner, Crisp Cool selected from the first colour test",
+    "report": "D:\\work\\viditor-color-test-2004a9f36847\\REPORT.md"
+  },
+  "notes": "Versioned look: never mutate in place. A change is a new version and a new treatment id. The cube is copied byte-for-byte from the exercise; sha256 is pinned in every treatment."
+}

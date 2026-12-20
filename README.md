@@ -9,6 +9,9 @@ command line, without touching a video editor's UI.
 - **`build_openshot.py`** turns it into an OpenShot project (`.osp`) and chapter
   files.
 - **`render.py`** renders the cut mp4 with ffmpeg (hard cuts, chapters embedded).
+- **`treat.py`** renders an input-set *treatment*: a versioned look (3D LUT),
+  dedicated-mic sync, full camera timeline and a high-quality working master +
+  review proxy. It is a technical preparation, not an edit.
 - **`upload_youtube.py`** publishes it (private by default) with chapters.
 - **`mkvprobe.py`** reads duration/fps/resolution/rotation straight from the
   container: Matroska/WebM natively (no extra tool), MP4/MOV via `ffprobe`
@@ -149,7 +152,55 @@ templates.
 
 ```sh
 python tests/test_viditor.py
+python tests/test_treat.py
 ```
+
+## Treatments (input-set preparation)
+
+An **input set** binds a camera original to a dedicated mic original. A
+**treatment** is the common preparation of that set — sync, look, dedicated
+audio, timeline and encoding — and is not editorial: it keeps the full camera
+timeline (no cuts, no captions). Later edits and transcript corrections build on
+the working master as separate steps.
+
+A treatment is a `coreback.treatment/v1` JSON recipe (see
+`projects/martha/docs/INPUT-SET-TREATMENT.md` §10). `treat.py` verifies the input
+SHA-256s against the recipe's originals, validates the versioned look + LUT hash
+and the multi-window sync evidence, then renders:
+
+| Output | Profile |
+| --- | --- |
+| `working-1080p.mp4` | 1080×1920, 30 fps CFR, H.264 High, CRF 15, preset slow, yuv420p, BT.709 limited; AAC 320k 48 kHz stereo, faststart |
+| `review-720p.mp4` | 720×1280, same timeline/audio, H.264 High, CRF 19, preset veryfast; AAC 160k |
+| `poster.jpg` | one frame at the recipe's `poster.at_s` (video time) |
+
+The camera's own audio is never mapped. The dedicated mic is placed at
+`+sync.offset_s` seconds (`t_video = t_audio + offset`) and padded/trimmed to
+the full camera timeline. The picture path is: auto-rotate → `fps=30` →
+`scale` with full-range BT.601 decode to RGB → `lut3d=file=<look>.cube:interp=tetrahedral`
+→ `format=yuv420p` → the look's `unsharp` → encode as BT.709 limited.
+
+```sh
+python treat.py --treatment recipe.json \
+  --sources video=video.mp4,audio=mic.mp3 \
+  --sync sync.json --looks-dir looks --out-dir out/ \
+  --ffmpeg /path/to/ffmpeg
+```
+
+`--dry-run` validates everything and prints the command without rendering;
+`--verify-only` re-verifies existing outputs and rewrites `result.json`;
+`--force` re-renders over existing outputs. A completed run writes
+`result.json` (`coreback.treatment-result/v1`, `status: ready` only when every
+verification check passes) and `command.txt`. The result includes output
+hashes/sizes, frame count, audio residual lag/correlation (measured in an early
+and a late window), the exact ffmpeg command and tool versions, and the input /
+LUT hashes.
+
+The look registry lives in `looks/<id>/v<version>/` (`spec.json` + the exact
+`.cube`; the LUT SHA-256 is pinned by the spec and the recipe). `crisp_cool@1`
+is the look selected from the 2026-12-18 colour test
+(`D:\work\viditor-color-test-2004a9f36847`). Never mutate a look in place: a
+tweak is a new version and therefore a new treatment id.
 
 ## Notes
 

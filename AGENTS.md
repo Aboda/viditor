@@ -26,10 +26,13 @@ mkvprobe.py ─ provides source metadata ─▶ render.py ─▶ <stem>.edition.
 | `mkvprobe.py` | Metadata reader: MKV/EBML parsed natively; MP4/MOV via ffprobe (`probe(path)`) |
 | `build_openshot.py` | Builds the `.osp` + chapter files; owns shared `load_plan()` |
 | `render.py` | Renders the cut mp4 with ffmpeg; embeds chapters |
+| `treat.py` | Renders an input-set treatment: versioned look/LUT, dedicated-mic sync, full timeline, working master + review proxy + poster + result.json |
+| `looks/<id>/v<version>/` | Versioned look registry: `spec.json` (parameters, post filters, pinned LUT SHA-256) + the exact `.cube` |
 | `upload_youtube.py` | Uploads via YouTube Data API v3 |
 | `youtube_auth.py` | One-time OAuth consent → `youtube_token.json` |
 | `youtube.example.json` | Upload metadata template (copied to `youtube.json`) |
 | `tests/test_viditor.py` | stdlib `unittest` suite |
+| `tests/test_treat.py` | stdlib `unittest` suite for treat.py (synthetic rotation/VFR/clap/offset sources) |
 
 Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
 `youtube_token.json`, `youtube_uploaded.json`.
@@ -38,6 +41,13 @@ Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
 
 - **Standard library only.** Do not add third-party Python dependencies; the
   scripts must run on a bare interpreter.
+- **Treatments are not edits.** `treat.py` keeps the full camera timeline with
+  no cuts or captions. `render.py` stays the editorial renderer. A treatment
+  recipe is `coreback.treatment/v1`; the record schema and the shared treatment
+  id formula live in `projects/martha/docs/INPUT-SET-TREATMENT.md` §10.
+- **Looks are versioned and pinned.** `looks/<id>/v<version>/spec.json` + the
+  `.cube`; the recipe pins `look.lut_sha256`, and `treat.py` refuses on any
+  mismatch. Never edit a look in place.
 - Anything machine- or user-specific is git-ignored and read from a local file,
   never hard-coded: `edition.json`, `youtube.json`, `viditor.local.json`.
 - Scripts compute their own `BASE_DIR` and write there, so they run from
@@ -114,6 +124,23 @@ that pair is what preserves audio on import.
   AAC, `+faststart`, and `-map_metadata/-map_chapters 1` from the `.ffmeta`.
 - ffmpeg discovery order: `--ffmpeg`, `VIDITOR_FFMPEG`/`FFMPEG`, `PATH`,
   `viditor.local.json`, `imageio-ffmpeg`.
+- `treat.py` uses the same discovery plus its own `ffprobe` lookup. It runs
+  ffmpeg with `cwd` = the look's directory so `lut3d=file=<name>.cube` needs no
+  Windows drive-letter escaping. `-x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709`
+  is required for ffmpeg 9 to actually tag primaries/transfer in the H.264
+  stream; `-color_primaries`/`-color_trc` alone leave them null. Do NOT add
+  `range=tv` to `-x264-params` (this libx264 prints a non-fatal "Error parsing
+  option 'range = tv'" warning; the range is tagged by `-color_range tv`).
+- `treat.py` never maps input 0's audio. Audio is `[1:a:0]` → `aresample` →
+  `adelay=<offset ms>:all=1` → `apad=whole_dur` → `atrim` → `[aud]`. No
+  `-shortest`; the full camera timeline is kept. The working encode is
+  `libx264 -preset slow -crf 15`, the review encode `-preset veryfast -crf 19`.
+- Audio verification is stdlib-only: decode to 8 kHz mono, decimate to 2 kHz,
+  first-difference, and cross-correlate an early and a late window (±150 ms).
+  Leading pre-offset silence and trailing padding are checked separately.
+- Treat output is idempotent: a `result.json` with `status: ready` whose three
+  output hashes still match makes a rerun a no-op; a changed recipe must get a
+  new treatment id (and a new output directory), never a silent overwrite.
 - MP4/MOV sources are probed with `ffprobe` (Matroska stays native). Discovery
   order: `probe(..., ffprobe=)`, `VIDITOR_FFPROBE`/`FFPROBE`, `PATH`, then
   `viditor.local.json`; `render.py --ffmpeg <path>` also points the probe at the
@@ -138,6 +165,7 @@ that pair is what preserves audio on import.
 
 ```sh
 python tests/test_viditor.py
+python tests/test_treat.py
 python build_openshot.py --dry-run     # keep/cut plan
 python render.py --dry-run             # exact ffmpeg command
 python render.py --limit 12 --preset ultrafast --out _preview.mp4
