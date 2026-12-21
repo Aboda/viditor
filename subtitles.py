@@ -18,6 +18,15 @@ character count so a segment does not end in a tiny orphan cue when earlier
 words can be moved into it.  Cues are millisecond precision, sorted,
 non-overlapping and inside ``[0, target_duration]``.
 
+Three burned caption highlight modes exist (``captions.highlight.mode``):
+``karaoke`` recolours spoken-word fill progressively, ``marker`` paints a
+progressive glyph-following highlighter outline behind spoken words, and the
+experimental ``marker_current`` paints a solid rectangular background behind
+**only the word currently being spoken** (earlier words return to plain).  The
+rectangle is laid out deterministically from the bundled Roboto Medium font
+metrics and drawn as an ASS vector shape below the unchanged white/purple
+lettering.  SRT/VTT sidecars never carry highlight styling.
+
 Standard-library Python only; no network, no R2.  Useful as a module::
 
     import subtitles
@@ -47,6 +56,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 
 TOOL = "viditor-subtitles/1"
@@ -80,12 +90,28 @@ DEFAULT_STYLE = {
 LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8})*$")
 HEX_COLOR_RE = re.compile(r"^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$")
 RGB_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
-HIGHLIGHT_MODES = ("karaoke", "marker")
+HIGHLIGHT_MODES = ("karaoke", "marker", "marker_current")
 DEFAULT_HIGHLIGHT = {"mode": "marker", "color": "#39FF14"}
 # Marker mode paints a thick highlight behind spoken words; the padding scales
 # with the caption font so compact test styles and the 48 px production style
 # both look like a highlighter stroke rather than a hard glyph shadow.
 MARKER_PADDING_RATIO = 0.25
+# marker_current paints a solid rectangular block behind only the active word.
+# The block is measured from the bundled Roboto Medium metrics: horizontal
+# padding is a fraction of the font size on each side, and the rectangle spans
+# from RECT_TOP_RATIO above the baseline to RECT_BOTTOM_RATIO below it (at
+# 48 px: 33.6 px above and 14.4 px below -> a 48 px tall block behind the
+# 35.1 px tall lowercase/ascender/descender glyph band).
+RECT_PADDING_X_RATIO = 0.15
+RECT_TOP_RATIO = 0.70
+RECT_BOTTOM_RATIO = 0.30
+# The rectangle geometry is measured with the bundled font; a different font
+# has different advances and metrics, so marker_current refuses it instead of
+# silently drawing the block in the wrong place.
+ROBOTO_MEDIUM_FONT = "Roboto Medium"
+ROBOTO_MEDIUM_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                  "fonts", "Roboto-Medium.ttf")
+_FONT_METRICS_CACHE = {}
 
 EPS = 1e-9
 
@@ -170,12 +196,14 @@ def _normalize_color(value, fallback):
 
 
 def resolve_highlight(highlight):
-    """Return None for plain captions, or a validated karaoke highlight object.
+    """Return None for plain captions, or a validated highlight object.
 
     The optional recipe object is
-    ``{"mode": "karaoke"|"marker", "color": "#RRGGBB"}``.  ``karaoke`` changes
-    the interior fill of spoken words; ``marker`` keeps the lettering white and
-    paints a coloured highlighter background behind spoken words.  Absent/None
+    ``{"mode": "karaoke"|"marker"|"marker_current", "color": "#RRGGBB"}``.
+    ``karaoke`` changes the interior fill of spoken words; ``marker`` keeps the
+    lettering white and paints a progressive highlighter outline behind spoken
+    words; ``marker_current`` keeps the lettering white and paints a solid
+    rectangular background behind only the currently spoken word.  Absent/None
     means plain captions.  Both fields are required when present; the colour is
     normalised to uppercase and only the two contract fields are kept so extra
     recipe noise cannot affect rendering or reports.
@@ -1072,6 +1100,316 @@ def _ass_override_colour(value, fallback):
     return "&H%02X%02X%02X&" % (blue, green, red)
 
 
+# --------------------------------------------------------------------------
+# marker_current: rectangular current-word background
+#
+# ASS has no text-extent query, so the rectangle's position has to be computed
+# before the ASS file is written.  libass lays this caption text out with the
+# bundled Roboto Medium font, so the same geometry is derived deterministically
+# from that font file itself (a small stdlib TTF reader: hmtx advances for the
+# horizontal positions, OS/2 winAscent/winDescent for libass's font-size scale
+# and line height).  There is no third-party dependency and no renderer
+# round-trip.  Verified against decoded frames in tests/test_karaoke_render.py.
+
+
+def _load_font_metrics(path=None):
+    """Read the metrics needed to lay out Roboto Medium text, cached per path.
+
+    The returned dict has ``units_per_em``, ``win_ascent``, ``win_descent``,
+    ``advances`` (per glyph id) and ``cmap`` (codepoint -> glyph id).  Only the
+    TrueType/OpenType tables needed for advance widths are parsed.  Any
+    problem raises :class:`SubtitleError` so marker_current never silently
+    falls back to guessed geometry.
+    """
+    path = ROBOTO_MEDIUM_PATH if path is None else os.fspath(path)
+    cached = _FONT_METRICS_CACHE.get(path)
+    if cached is not None:
+        return cached
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        raise SubtitleError(
+            "marker_current: cannot read the bundled %s font %s: %s"
+            % (ROBOTO_MEDIUM_FONT, path, exc))
+    try:
+        metrics = _parse_font_metrics(data)
+    except (struct.error, IndexError, KeyError, ValueError) as exc:
+        raise SubtitleError(
+            "marker_current: cannot parse the bundled %s font %s: %s"
+            % (ROBOTO_MEDIUM_FONT, path, exc))
+    metrics["path"] = path
+    _FONT_METRICS_CACHE[path] = metrics
+    return metrics
+
+
+def _parse_font_metrics(data):
+    """Parse unitsPerEm, OS/2 win metrics, hmtx advances and cmap from a TTF."""
+    if data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+        raise ValueError("not a TrueType/OpenType font")
+    table_count = struct.unpack_from(">H", data, 4)[0]
+    tables = {}
+    for index in range(table_count):
+        record = 12 + index * 16
+        tag = data[record:record + 4].decode("latin1")
+        offset, length = struct.unpack_from(">II", data, record + 8)
+        tables[tag] = (offset, length)
+    for needed in ("head", "hhea", "OS/2", "hmtx", "maxp", "cmap"):
+        if needed not in tables:
+            raise ValueError("missing %s table" % needed)
+
+    head = tables["head"][0]
+    units_per_em = struct.unpack_from(">H", data, head + 18)[0]
+    if units_per_em <= 0:
+        raise ValueError("unitsPerEm must be positive")
+
+    hhea = tables["hhea"][0]
+    num_metrics = struct.unpack_from(">H", data, hhea + 34)[0]
+    os2 = tables["OS/2"][0]
+    win_ascent, win_descent = struct.unpack_from(">HH", data, os2 + 74)
+    if win_ascent + win_descent <= 0:
+        raise ValueError("OS/2 winAscent + winDescent must be positive")
+
+    maxp = tables["maxp"][0]
+    num_glyphs = struct.unpack_from(">H", data, maxp + 4)[0]
+    hmtx = tables["hmtx"][0]
+    if num_metrics < 1 or num_glyphs < num_metrics:
+        raise ValueError("invalid hmtx metric count")
+    advances = []
+    for index in range(num_metrics):
+        advances.append(struct.unpack_from(">H", data, hmtx + index * 4)[0])
+    # Glyphs past numberOfHMetrics have no advance entry of their own; they
+    # reuse the last advance (a standard OpenType rule).
+    advances.extend([advances[-1]] * (num_glyphs - num_metrics))
+
+    cmap_start = tables["cmap"][0]
+    subtable_count = struct.unpack_from(">H", data, cmap_start + 2)[0]
+    full = None
+    basic = None
+    for index in range(subtable_count):
+        platform, encoding, offset = struct.unpack_from(
+            ">HHI", data, cmap_start + 4 + index * 8)
+        subtable = cmap_start + offset
+        fmt = struct.unpack_from(">H", data, subtable)[0]
+        if fmt == 12 and (platform, encoding) in ((3, 10), (0, 4), (0, 6)):
+            full = subtable
+            break
+        if fmt == 4 and (platform, encoding) in ((3, 1), (0, 3)) and basic is None:
+            basic = subtable
+    if full is None:
+        full = basic
+    if full is None:
+        raise ValueError("no Unicode cmap subtable")
+
+    cmap = {}
+    fmt = struct.unpack_from(">H", data, full)[0]
+    if fmt == 12:
+        groups = struct.unpack_from(">I", data, full + 12)[0]
+        for index in range(groups):
+            start, end, glyph = struct.unpack_from(">III", data, full + 16 + index * 12)
+            for codepoint in range(start, end + 1):
+                cmap[codepoint] = glyph + (codepoint - start)
+    else:
+        seg_x2 = struct.unpack_from(">H", data, full + 6)[0]
+        segments = seg_x2 // 2
+        ends = full + 14
+        starts = ends + seg_x2 + 2
+        deltas = starts + seg_x2
+        ranges = deltas + seg_x2
+        for index in range(segments):
+            end = struct.unpack_from(">H", data, ends + index * 2)[0]
+            start = struct.unpack_from(">H", data, starts + index * 2)[0]
+            delta = struct.unpack_from(">h", data, deltas + index * 2)[0]
+            range_offset = struct.unpack_from(">H", data, ranges + index * 2)[0]
+            if start > end:
+                continue
+            for codepoint in range(start, end + 1):
+                if codepoint == 0xFFFF:
+                    continue
+                if range_offset == 0:
+                    glyph = (codepoint + delta) & 0xFFFF
+                else:
+                    address = (ranges + index * 2 + range_offset
+                               + (codepoint - start) * 2)
+                    glyph = struct.unpack_from(">H", data, address)[0]
+                    if glyph:
+                        glyph = (glyph + delta) & 0xFFFF
+                if glyph:
+                    cmap[codepoint] = glyph
+
+    return {"units_per_em": units_per_em, "win_ascent": win_ascent,
+            "win_descent": win_descent, "advances": advances, "cmap": cmap}
+
+
+def _metrics_advance_units(metrics, text):
+    """Sum of the bundled font's advance widths for *text*, in font units."""
+    total = 0
+    advances = metrics["advances"]
+    cmap = metrics["cmap"]
+    for char in text:
+        glyph = cmap.get(ord(char))
+        if glyph is None or glyph >= len(advances):
+            raise SubtitleError(
+                "highlight.mode 'marker_current': bundled %s has no glyph for %r"
+                % (ROBOTO_MEDIUM_FONT, char))
+        total += advances[glyph]
+    return total
+
+
+def _marker_current_metrics(style):
+    """Validate marker_current's style assumptions and return the font metrics.
+
+    The rectangle is positioned from the bundled Roboto Medium metrics and
+    libass's bottom-center line layout.  Other fonts, bold synthetic faces or
+    other alignments would move the text away from the computed boxes, so
+    they are refused with a clear error instead of drifting silently.
+    """
+    font = " ".join(str(style.get("font", "")).split()).lower()
+    if font != ROBOTO_MEDIUM_FONT.lower():
+        raise SubtitleError(
+            "highlight.mode 'marker_current': rectangle layout is measured with "
+            "the bundled %s font (style.font is %r)"
+            % (ROBOTO_MEDIUM_FONT, style.get("font")))
+    if style.get("bold"):
+        raise SubtitleError(
+            "highlight.mode 'marker_current': rectangle layout needs bold:false "
+            "(the bundled regular weight)")
+    if int(style.get("alignment", 0)) != 2:
+        raise SubtitleError(
+            "highlight.mode 'marker_current': rectangle layout supports "
+            "bottom-center alignment only (alignment: 2)")
+    return _load_font_metrics()
+
+
+def _ass_coord(value):
+    """Format a drawing coordinate/position for ASS with 2-decimal precision."""
+    return "%.2f" % value
+
+
+def _ass_rect_path(width, height):
+    """ASS vector drawing (\p1) path for a solid axis-aligned rectangle."""
+    return ("m 0 0 l %s 0 l %s %s l 0 %s"
+            % (_ass_coord(width), _ass_coord(width), _ass_coord(height),
+               _ass_coord(height)))
+
+
+def _current_word_intervals(words, start_cs, end_cs):
+    """Return ``(start_cs, end_cs, word_index)`` spans for current-only state.
+
+    A word is highlighted only on the ASS centisecond grid while it is the
+    word being spoken: from its rounded start (rounded/clamped exactly like
+    the existing karaoke/marker word state; starts never move backwards) to
+    its rounded end, clipped to the cue.  The next word's start always ends
+    the previous highlight, so malformed overlapping or tied timings never
+    produce two highlights, backwards/negative durations or empty events.
+    Zero-length words (end <= start, including ties and inverted spans) never
+    highlight.  Gaps between words, leading padding and trailing padding emit
+    nothing.  Word text/order is untouched.
+    """
+    starts = []
+    running = start_cs
+    for word in words:
+        word_cs = (word["start_ms"] + 5) // 10
+        word_cs = min(max(word_cs, start_cs), end_cs)
+        if word_cs < running:
+            word_cs = running
+        starts.append(word_cs)
+        running = word_cs
+    intervals = []
+    for index, word in enumerate(words):
+        start = starts[index]
+        end = (word["end_ms"] + 5) // 10
+        end = min(max(end, start), end_cs)
+        if index + 1 < len(words) and starts[index + 1] < end:
+            end = starts[index + 1]
+        if end > start:
+            intervals.append((start, end, index))
+    return intervals
+
+
+def _marker_current_geometry(style, metrics, chunks, play_x, play_y):
+    """Per-line, per-word x extents and baselines for the rectangle layout.
+
+    libass requests the font with FT_SIZE_REQUEST_TYPE_REAL_DIM, so the style's
+    font size spans the OS/2 winAscent + winDescent font units (Roboto Medium:
+    2701).  The glyph scale is therefore ``font_size / (win_ascent +
+    win_descent)`` px per font unit, a line box is exactly ``font_size`` tall
+    (consecutive baselines are ``font_size`` apart), and the last baseline is
+    ``play_y - margin_v - win_descent * scale``.  Centered lines are centered
+    in the margin box, i.e. at ``(play_x + margin_l - margin_r) / 2``.
+    """
+    font_size = float(style["font_size"])
+    scale = font_size / float(metrics["win_ascent"] + metrics["win_descent"])
+    space = _metrics_advance_units(metrics, " ") * scale
+    center = (play_x + int(style["margin_l"]) - int(style["margin_r"])) / 2.0
+    baseline0 = (play_y - int(style["margin_v"])
+                 - metrics["win_descent"] * scale
+                 - (len(chunks) - 1) * font_size)
+    spans = {}
+    for line_index, line in enumerate(chunks):
+        widths = [_metrics_advance_units(metrics, chunk["text"]) * scale
+                  for chunk in line]
+        line_width = sum(widths) + space * (len(line) - 1)
+        x = center - line_width / 2.0
+        for chunk, width in zip(line, widths):
+            key = (chunk["word"], line_index)
+            span = spans.get(key)
+            if span is None:
+                spans[key] = [x, x + width]
+            else:
+                span[1] = x + width
+            x += width + space
+    return {"font_size": font_size, "baseline0": baseline0, "spans": spans}
+
+
+def _marker_current_events(cue, start_ms, end_ms, start_cs, end_cs, style,
+                           highlight, metrics, play_x, play_y):
+    """Layer-0 rectangular background events for one cue (marker_current).
+
+    Each returned event covers one active word's centisecond interval and is a
+    single solid green ASS vector rectangle positioned behind that word (words
+    hard-broken across lines get one rectangle per line segment).  Empty
+    intervals are not emitted, so there is no rectangle before the first word,
+    in a gap, after a word ends, or during trailing cue padding.  The caller
+    draws the unchanged white/purple lettering on layer 1 for the full cue.
+    """
+    words = _highlight_words(cue, start_ms, end_ms)
+    width = int(style["max_line_chars"])
+    max_lines = int(style["max_lines"])
+    chunks = _wrap_highlight_chunks(words, width, max_lines)
+    plain_from_chunks = [" ".join(chunk["text"] for chunk in line)
+                         for line in chunks]
+    plain_lines = _wrap_text(_clean_text(cue.get("text")), width, max_lines)
+    if plain_from_chunks != plain_lines:
+        raise SubtitleError(
+            "highlight: internal word wrapping does not match plain captions")
+
+    geometry = _marker_current_geometry(style, metrics, chunks, play_x, play_y)
+    font_size = geometry["font_size"]
+    pad_x = RECT_PADDING_X_RATIO * font_size
+    above = RECT_TOP_RATIO * font_size
+    below = RECT_BOTTOM_RATIO * font_size
+    fill = _ass_override_colour(highlight["color"], DEFAULT_HIGHLIGHT["color"])
+
+    events = []
+    for first_cs, last_cs, word_index in _current_word_intervals(
+            words, start_cs, end_cs):
+        rects = []
+        for (owner, line_index), span in geometry["spans"].items():
+            if owner != word_index:
+                continue
+            baseline = geometry["baseline0"] + line_index * font_size
+            rects.append((line_index, span[0] - pad_x, baseline - above,
+                          span[1] + pad_x, baseline + below))
+        rects.sort()
+        for _line_index, x0, y0, x1, y1 in rects:
+            text = ("{\\an7\\pos(%s,%s)\\bord0\\shad0\\1a&H00&\\3a&HFF&\\1c%s\\p1}%s{\\p0}"
+                    % (_ass_coord(x0), _ass_coord(y0), fill,
+                       _ass_rect_path(x1 - x0, y1 - y0)))
+            events.append((first_cs, last_cs, text))
+    return events
+
+
 def _wrap_highlight_chunks(words, width, max_lines):
     """Wrap words exactly like :func:`_wrap_text`, keeping token ownership.
 
@@ -1329,12 +1667,22 @@ def format_ass(cues, style=None, width=1080, height=1920, duration_s=None,
     and emits a layer-0 green highlighter background behind spoken words while
     the unchanged text is drawn on layer 1.  Without *highlight* the output is
     byte-for-byte the plain ASS formatter.
+
+    Mode ``marker_current`` is the current-word-only rectangular experiment:
+    only the word whose ``start <= t < end`` is active gets a solid layer-0
+    rectangle behind it, and earlier words return to plain.  The rectangle is
+    measured from the bundled Roboto Medium metrics, so this mode requires the
+    ``Roboto Medium`` style with ``bold:false`` and bottom-center alignment
+    (``alignment: 2``); the layer-1 lettering is the unchanged plain text.
     """
     rows, resolved, bound_ms = _prepare_cues(cues, style, duration_s)
     highlight = resolve_highlight(highlight)
     play_x = _positive_dim(width, 1080)
     play_y = _positive_dim(height, 1920)
     bound_cs = bound_ms // 10 if bound_ms is not None else None
+    metrics = None
+    if highlight is not None and highlight["mode"] == "marker_current":
+        metrics = _marker_current_metrics(resolved)
 
     lines_out = [
         "[Script Info]",
@@ -1375,6 +1723,16 @@ def format_ass(cues, style=None, width=1080, height=1920, duration_s=None,
             for event_start, event_end, text in background:
                 lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
                                  % (_ass_time_cs(event_start), _ass_time_cs(event_end), text))
+            lines_out.append("Dialogue: 1,%s,%s,Default,,0,0,0,,%s"
+                             % (_ass_time_cs(start_cs), _ass_time_cs(end_cs), plain_text))
+        elif highlight["mode"] == "marker_current":
+            background = _marker_current_events(
+                row["cue"], start_ms, end_ms, start_cs, end_cs, resolved,
+                highlight, metrics, play_x, play_y)
+            for event_start, event_end, text in background:
+                lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
+                                 % (_ass_time_cs(event_start), _ass_time_cs(event_end), text))
+            plain_text = "\\N".join(_ass_escape(line) for line in row["lines"])
             lines_out.append("Dialogue: 1,%s,%s,Default,,0,0,0,,%s"
                              % (_ass_time_cs(start_cs), _ass_time_cs(end_cs), plain_text))
         else:
@@ -1646,8 +2004,9 @@ def main(argv=None):
     parser.add_argument("--language", default="es", help="caption language token (default: es)")
     parser.add_argument("--ass", action="store_true", help="also write captions.ass")
     parser.add_argument("--highlight", default=None,
-                        help="progressive karaoke highlight JSON file or inline object, "
-                             "e.g. '{\"mode\":\"karaoke\",\"color\":\"#39FF14\"}'; requires --ass")
+                        help="word-highlight JSON file or inline object: mode karaoke, "
+                             "marker or marker_current, e.g. "
+                             "'{\"mode\":\"marker_current\",\"color\":\"#39FF14\"}'; requires --ass")
     parser.add_argument("--report", default=None, help="write a JSON build report here")
     args = parser.parse_args(argv)
 

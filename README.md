@@ -164,6 +164,7 @@ python tests/test_treat.py
 python tests/test_subtitles.py
 python tests/test_derive.py
 python tests/test_karaoke_render.py
+python tests/test_marker_current_render.py
 ```
 
 ## Treatments (input-set preparation)
@@ -253,6 +254,19 @@ punctuation, wrapping and timing do not change; SRT/VTT stay plain text and do
 not carry styling. Martha fills the green marker object by default for new burn
 requests.
 
+The experimental **`marker_current`** mode (2026-12-21, candidate only; the
+default is still `marker`) highlights **only the currently spoken word**: a
+solid `#39FF14` rectangular block sits behind the active word while
+`start <= t < end`, and earlier words return to plain at the next start; gaps,
+leading and trailing padding have no block. The rectangle is measured from the
+bundled Roboto Medium font itself (stdlib TTF metrics) and drawn as a layer-0
+ASS vector shape below the unchanged white/purple lettering: padded 15% of the
+font size on each side, from 0.70 font sizes above the baseline to 0.30 below
+(a 48 px tall block at the 48 px production style, square corners). It requires
+`font: "Roboto Medium"`, `bold: false` and `alignment: 2` (other styles raise a
+`SubtitleError`). Overlapping or tied word timings are deterministic: the next
+word always takes over at its start, and zero-length words never highlight.
+
 An optional top-level `audio` object (`{"gain_db": 28.6}` for the follow-up B04
 sample) applies linear gain to the output audio before AAC; absent/null is
 unity. It is valid only with `render_video:true`; `derive.py` verifies the
@@ -260,11 +274,12 @@ decoded true peak (must be below 0 dBFS) and integrated loudness when audio is
 present. There is no automatic normalisation or limiter.
 
 The real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
-§10–§13: the v1/v2 history, full-master Spanish sidecars, the v3 karaoke sample
-(`d-65879d98265a29af`) and the marker-highlight/louder-audio B04 follow-up
-(`d-d3d2163a5cab7d1e`; 11 cues; 972 frames). The owner's caption briefs are
-`projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md` and the current review
-record in `SUBTITLES-AND-DERIVATIVES.md` §13.
+§10–§15: the v1/v2 history, full-master Spanish sidecars, the v3 karaoke sample
+(`d-65879d98265a29af`), the marker-highlight/louder-audio B04 follow-up
+(`d-d3d2163a5cab7d1e`; 11 cues; 972 frames) and the current-word rectangular
+**candidate** (`d-2c511fa3255d7007`, `marker_current`, awaiting owner review).
+The owner's caption briefs are `projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md`
+and the current review record in `SUBTITLES-AND-DERIVATIVES.md` §15.
 `render.py` and `edition.json` remain the older single-source editorial path;
 they do not enforce a working-master source or burn captions.
 

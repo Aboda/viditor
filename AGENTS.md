@@ -70,7 +70,18 @@ Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
   thick green `\bord` outline (transparent fill) behind spoken words, while
   layer 1 keeps the unchanged white/purple lettering, so letter interiors never
   change colour. The legacy `"karaoke"` mode (inline `\1c` fill progression)
-  remains valid for old v3 recipes. `build_cue_tracks()` keeps per-word spans;
+  remains valid for old v3 recipes. The experimental `"marker_current"` mode
+  (candidate only, default unchanged) is current-word-only: layer-0 solid
+  `#39FF14` vector rectangles (`\p1`) behind just the word whose rounded
+  `start <= t < end`; the next start truncates the previous word, gaps/padding
+  emit nothing, and zero-length/inverted words never highlight. Its geometry is
+  computed from the bundled `fonts/Roboto-Medium.ttf` with a small stdlib TTF
+  reader (`hmtx` advances + OS/2 winAscent/winDescent reproduce libass's
+  `font_size / 2701` scale and `font_size` line pitch): word advance span
+  padded ±0.15·font_size, from baseline−0.70·font_size to baseline+0.30·font_size
+  (48 px tall at 48 px, square corners). `marker_current` refuses a style whose
+  font is not `Roboto Medium`, `bold:true`, or `alignment != 2`, because the
+  block would drift from the text. `build_cue_tracks()` keeps per-word spans;
   SRT/VTT stay plain. Absent/null highlight must keep old canonical JSON and ids
   byte-identical; extra keys are ignored and only `mode`/`color` enter the
   determinant.
@@ -203,6 +214,7 @@ python tests/test_treat.py
 python tests/test_subtitles.py
 python tests/test_derive.py
 python tests/test_karaoke_render.py
+python tests/test_marker_current_render.py
 python build_openshot.py --dry-run     # keep/cut plan
 python render.py --dry-run             # exact ffmpeg command
 python render.py --limit 12 --preset ultrafast --out _preview.mp4

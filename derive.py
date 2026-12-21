@@ -7,12 +7,14 @@ captions (SRT/VTT sidecars, an ASS burn, or both).  The working master and the
 ASR transcript are verified by SHA-256 before anything is written; captions are
 built by subtitles.py; cuts are done with one ffmpeg filter graph over one
 input (trim/atrim, setpts/asetpts, concat).  An optional
-``captions.highlight`` adds progressive word highlighting to the ASS burn only
+``captions.highlight`` adds word highlighting to the ASS burn only
 (``karaoke`` recolours spoken-word fill; ``marker`` paints a highlighter
-background behind spoken words while the lettering stays white); SRT/VTT stay
-plain.  An optional top-level ``audio`` object (``{"gain_db": number}``) applies
-linear gain to the output audio before AAC; absent/null means unity gain.  No
-LUT is applied and no raw or review media is read.
+background behind spoken words while the lettering stays white;
+``marker_current`` paints that background behind only the current word);
+SRT/VTT stay plain.  An optional top-level ``audio`` object
+(``{"gain_db": number}``) applies linear gain to the output audio before AAC;
+absent/null means unity gain.  No LUT is applied and no raw or review media is
+read.
 
 Outputs (in --out-dir):
   video.mp4                    only when render_video is true (H.264 High, AAC)
@@ -71,7 +73,7 @@ BITRATE_RE = re.compile(r"^[0-9]+[kKmM]?$")
 AUDIO_CODEC_NAME = "aac"
 
 CAPTION_MODES = ("sidecar", "burn", "burn+sidecar")
-HIGHLIGHT_MODES = ("karaoke", "marker")
+HIGHLIGHT_MODES = ("karaoke", "marker", "marker_current")
 AUDIO_MIN_GAIN_DB = -24.0
 AUDIO_MAX_GAIN_DB = 48.0
 X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
@@ -1476,8 +1478,11 @@ def print_dry_run(ctx, prep, ffmpeg, out_dir):
               % (len(prep["cues"]),
                  max((float(cue["end"]) for cue in prep["cues"]), default=0.0)))
         if ctx.get("highlight"):
-            print("  highlight: %s %s (progressive, burned into the video)"
-                  % (ctx["highlight"]["mode"], ctx["highlight"]["color"]))
+            highlight_mode = ctx["highlight"]["mode"]
+            wording = ("current-word background"
+                       if highlight_mode == "marker_current" else "progressive")
+            print("  highlight: %s %s (%s, burned into the video)"
+                  % (highlight_mode, ctx["highlight"]["color"], wording))
     else:
         print("captions: off")
     if ctx.get("audio"):

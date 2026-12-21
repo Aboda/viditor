@@ -427,6 +427,26 @@ def marker_recipe(audio_gain_db=None):
 SAMPLE_B04_MARKER = marker_recipe()
 SAMPLE_B04_MARKER_AUDIO = marker_recipe(28.6)
 
+
+def marker_current_recipe(audio_gain_db=None):
+    """B04 style v3 + experimental current-word marker background."""
+    recipe = marker_recipe(audio_gain_db)
+    recipe["captions"]["highlight"] = {
+        "mode": "marker_current", "color": "#39FF14"}
+    recipe["title"] = "B04 — El espectáculo es el esposo (marker_current highlight)"
+    recipe["notes"] = "experimental test vector: current-word marker highlight%s." % (
+        "" if audio_gain_db is None else " plus +%s dB audio gain" % audio_gain_db)
+    if audio_gain_db is not None:
+        recipe["derivative_id"] = "d-2c511fa3255d7007"
+    else:
+        recipe["derivative_id"] = "d-6cd3ac486941d87c"
+    return recipe
+
+
+SAMPLE_B04_MARKER_CURRENT = marker_current_recipe()
+SAMPLE_B04_MARKER_CURRENT_AUDIO = marker_current_recipe(28.6)
+
+
 PLAIN_SOURCE_SHA = "a" * 64
 PLAIN_TRANSCRIPT_SHA = "d" * 64
 PLAIN_MEDIA_ID = "c" * 64
@@ -610,6 +630,54 @@ class DerivativeIdTests(unittest.TestCase):
             changed = json.loads(json.dumps(SAMPLE_B04))
             changed[field] = value
             self.assertEqual(derive.compute_derivative_id(changed), base, field)
+
+    def test_marker_current_vector_and_determinant(self):
+        self.assertEqual(derive.HIGHLIGHT_MODES,
+                         ("karaoke", "marker", "marker_current"))
+        current = json.loads(json.dumps(SAMPLE_B04_MARKER_CURRENT))
+        self.assertEqual(derive.compute_derivative_id(current),
+                         "d-6cd3ac486941d87c")
+        ctx = derive.validate_recipe(json.loads(json.dumps(current)))
+        self.assertEqual(ctx["highlight"],
+                         {"mode": "marker_current", "color": "#39FF14"})
+        self.assertIsNone(ctx["audio"])
+        canonical = derive.canonical_json(derive.derivative_determinant(current))
+        self.assertIn('"highlight":{"color":"#39FF14","mode":"marker_current"}',
+                      canonical)
+        self.assertNotIn('"audio":', canonical)
+        # The mode is part of the determinant: marker_current differs from marker.
+        marker = json.loads(json.dumps(SAMPLE_B04_MARKER))
+        self.assertEqual(derive.compute_derivative_id(marker),
+                         "d-784aa1223fc7f0e8")
+        self.assertNotEqual(derive.compute_derivative_id(current),
+                            derive.compute_derivative_id(marker))
+        # Extra keys are ignored and projected away, matching Go/coreback.
+        extra = json.loads(json.dumps(current))
+        extra["captions"]["highlight"]["lead_ms"] = 60
+        self.assertEqual(derive.compute_derivative_id(extra),
+                         "d-6cd3ac486941d87c")
+        self.assertEqual(derive.canonical_json(
+            derive.derivative_determinant(extra)), canonical)
+        recolor = json.loads(json.dumps(current))
+        recolor["captions"]["highlight"]["color"] = "#00FF00"
+        self.assertNotEqual(derive.compute_derivative_id(recolor),
+                            "d-6cd3ac486941d87c")
+
+        # Pinned B04 marker_current + audio 28.6 vector; the existing
+        # marker+audio id must remain unchanged.
+        audio = json.loads(json.dumps(SAMPLE_B04_MARKER_CURRENT_AUDIO))
+        self.assertEqual(derive.compute_derivative_id(audio),
+                         "d-2c511fa3255d7007")
+        ctx = derive.validate_recipe(json.loads(json.dumps(audio)))
+        self.assertEqual(ctx["highlight"],
+                         {"mode": "marker_current", "color": "#39FF14"})
+        self.assertEqual(ctx["audio"], {"gain_db": 28.6})
+        canon_audio = derive.canonical_json(derive.derivative_determinant(audio))
+        self.assertTrue(canon_audio.startswith(
+            '{"audio":{"gain_db":28.6},"captions":{"highlight":'
+            '{"color":"#39FF14","mode":"marker_current"}'), canon_audio[:220])
+        self.assertEqual(derive.compute_derivative_id(SAMPLE_B04_MARKER_AUDIO),
+                         "d-d3d2163a5cab7d1e")
 
     def test_every_determinant_field_changes_the_id(self):
         base = derive.compute_derivative_id(SAMPLE_B04)
@@ -832,6 +900,60 @@ class RecipeValidationTests(unittest.TestCase):
         side_ctx = derive.validate_recipe(side)
         self.assertIsNone(side_ctx["highlight"])
         self.assertEqual(side_ctx["derivative_id"], derive.compute_derivative_id(side))
+
+    def test_marker_current_highlight_validation_and_sidecar_rule(self):
+        self.assertEqual(derive.HIGHLIGHT_MODES,
+                         ("karaoke", "marker", "marker_current"))
+        # marker_current is accepted on both burn modes and projected to its
+        # two contract fields; extra keys are ignored.
+        for mode in ("burn", "burn+sidecar"):
+            recipe = plain_recipe()
+            recipe["captions"]["mode"] = mode
+            recipe["captions"]["highlight"] = {
+                "mode": "marker_current", "color": "#39FF14"}
+            reseal(recipe)
+            ctx = derive.validate_recipe(recipe)
+            self.assertEqual(ctx["highlight"],
+                             {"mode": "marker_current", "color": "#39FF14"})
+            self.assertEqual(ctx["mode"], mode)
+            extra = json.loads(json.dumps(recipe))
+            extra["captions"]["highlight"]["lead_ms"] = 60
+            reseal(extra)
+            self.assertEqual(derive.validate_recipe(extra)["highlight"],
+                             ctx["highlight"])
+            self.assertEqual(derive.compute_derivative_id(extra),
+                             derive.compute_derivative_id(recipe))
+            # The mode is determinant: marker_current differs from marker.
+            marker = json.loads(json.dumps(recipe))
+            marker["captions"]["highlight"]["mode"] = "marker"
+            reseal(marker)
+            self.assertNotEqual(derive.compute_derivative_id(marker),
+                                derive.compute_derivative_id(recipe))
+
+        # marker_current is refused on sidecar-only recipes, rendered or not.
+        for render_video in (True, False):
+            recipe = plain_recipe()
+            recipe["captions"]["mode"] = "sidecar"
+            if not render_video:
+                recipe["render_video"] = False
+                recipe["encode"] = None
+            recipe["captions"]["highlight"] = {
+                "mode": "marker_current", "color": "#39FF14"}
+            reseal(recipe)
+            with self.assertRaises(derive.DeriveError) as caught:
+                derive.validate_recipe(recipe)
+            self.assertIn(
+                "captions.highlight: only valid with captions.mode burn",
+                str(caught.exception))
+
+        # Unknown modes are still refused, and the error names every mode.
+        unknown = plain_recipe()
+        unknown["captions"]["highlight"] = {
+            "mode": "bounce", "color": "#39FF14"}
+        reseal(unknown)
+        with self.assertRaises(derive.DeriveError) as caught:
+            derive.validate_recipe(unknown)
+        self.assertIn("karaoke, marker, marker_current", str(caught.exception))
 
     def test_sidecar_only_recipe_is_valid(self):
         recipe = json.loads(json.dumps(MASTER_CAPTIONS))

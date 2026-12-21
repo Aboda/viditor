@@ -158,6 +158,33 @@ def ass_marker_states(payload):
     return states
 
 
+RECT_EVENT_RE = re.compile(
+    r"^\{\\an7\\pos\(([-0-9.]+),([-0-9.]+)\)\\bord0\\shad0\\1a&H00&\\3a&HFF&"
+    r"\\1c&H([0-9A-F]{6})&\\p1\}"
+    r"m 0 0 l ([-0-9.]+) 0 l ([-0-9.]+) ([-0-9.]+) l 0 ([-0-9.]+)\{\\p0\}$")
+
+
+def ass_rect_events(rows):
+    """Decode marker_current layer-0 rows into rectangle dicts.
+
+    Each row must be exactly one solid axis-aligned rectangle path at an
+    ``\\an7\\pos`` origin, filled with the highlight colour and no border.
+    """
+    rects = []
+    for row in rows:
+        if row[0] != "0":
+            continue
+        match = RECT_EVENT_RE.match(row[9])
+        assert match is not None, row[9]
+        x, y, colour, width, width_again, height, height_again = match.groups()
+        assert width == width_again and height == height_again, row[9]
+        rects.append({"start": ass_cs(row[1]), "end": ass_cs(row[2]),
+                      "x": float(x), "y": float(y), "width": float(width),
+                      "height": float(height), "colour": colour,
+                      "payload": row[9]})
+    return rects
+
+
 def srt_ms(stamp):
     hours, minutes, rest = stamp.split(":")
     seconds, millis = rest.split(",")
@@ -1582,7 +1609,11 @@ class MarkerFormatTests(unittest.TestCase):
         self.assertEqual(st.resolve_highlight(
             {"mode": "karaoke", "color": "#39FF14"}),
             {"mode": "karaoke", "color": "#39FF14"})
-        self.assertEqual(st.HIGHLIGHT_MODES, ("karaoke", "marker"))
+        self.assertEqual(st.resolve_highlight(
+            {"mode": "marker_current", "color": "#39FF14"}),
+            {"mode": "marker_current", "color": "#39FF14"})
+        self.assertEqual(st.HIGHLIGHT_MODES,
+                         ("karaoke", "marker", "marker_current"))
 
     def marker_rows(self, cue, style=None, **kwargs):
         rows = ass_dialogues(st.format_ass([cue], style=style,
@@ -1706,6 +1737,287 @@ class MarkerFormatTests(unittest.TestCase):
                           highlight=self.MARKER)
         with self.assertRaises(st.SubtitleError):
             st.resolve_highlight({"mode": "highlighter", "color": "#39FF14"})
+
+
+class MarkerCurrentFormatTests(unittest.TestCase):
+    """marker_current: current-word-only solid rectangle behind lettering."""
+
+    CURRENT = {"mode": "marker_current", "color": "#39FF14"}
+    GREEN = "14FF39"
+
+    def rows(self, cue, style=None, **kwargs):
+        text = st.format_ass([cue], style=style, highlight=self.CURRENT, **kwargs)
+        all_rows = ass_dialogues(text)
+        return ([row for row in all_rows if row[0] == "0"],
+                [row for row in all_rows if row[0] == "1"], text)
+
+    def test_contract_and_resolve(self):
+        self.assertEqual(
+            st.resolve_highlight({"mode": "marker_current", "color": "#39ff14",
+                                  "ignored": True, "geometry": "x"}),
+            {"mode": "marker_current", "color": "#39FF14"})
+        self.assertEqual(st.HIGHLIGHT_MODES,
+                         ("karaoke", "marker", "marker_current"))
+        self.assertEqual(st.DEFAULT_HIGHLIGHT,
+                         {"mode": "marker", "color": "#39FF14"})
+        for bad in ({"mode": "marker_current"},
+                    {"mode": "marker_current", "color": "green"},
+                    {"mode": "current", "color": "#39FF14"}):
+            with self.assertRaises(st.SubtitleError, msg=repr(bad)):
+                st.resolve_highlight(bad)
+
+    def test_only_active_word_has_a_rectangle_no_leading_gap_or_trailing(self):
+        cue = {"start": 0.0, "end": 2.0, "text": "hola mundo verde", "words": [
+            {"text": "hola", "start": 0.5, "end": 1.0},
+            {"text": "mundo", "start": 1.0, "end": 1.5},
+            {"text": "verde", "start": 1.5, "end": 1.8},
+        ]}
+        background, text, _ass = self.rows(cue)
+        rects = ass_rect_events(background)
+        # Exactly one rectangle per word interval; nothing before 0.50, in the
+        # 1.80-2.00 trailing padding, and no accumulation after a word ends.
+        self.assertEqual([(rect["start"], rect["end"]) for rect in rects],
+                         [(50, 100), (100, 150), (150, 180)])
+        self.assertEqual([rect["colour"] for rect in rects],
+                         [self.GREEN] * 3)
+        # The layer-1 lettering stays the unchanged plain cue for the whole cue.
+        self.assertEqual(len(text), 1)
+        self.assertEqual((text[0][1], text[0][2], text[0][9]),
+                         ("0:00:00.00", "0:00:02.00", "hola mundo verde"))
+        self.assertNotIn("\\1c", text[0][9])
+        # Each rectangle is positioned on the active word (golden 48 px style
+        # geometry, from the bundled Roboto Medium metrics): padded 7.20 px on
+        # each side, 33.60 px above and 14.40 px below the 1350.14 baseline.
+        self.assertEqual(
+            [(rect["x"], rect["y"], rect["width"], rect["height"])
+             for rect in rects],
+            [(386.88, 1316.54, 84.31, 48.0),
+             (465.86, 1316.54, 127.80, 48.0),
+             (588.32, 1316.54, 104.80, 48.0)])
+        for rect in rects:
+            self.assertIn("\\p1", rect["payload"])
+            self.assertIn("\\bord0", rect["payload"])
+            self.assertIn("\\shad0", rect["payload"])
+            self.assertIn("\\1a&H00&", rect["payload"])
+            self.assertIn("\\3a&HFF&", rect["payload"])
+            self.assertIn("\\1c&H%s&" % self.GREEN, rect["payload"])
+
+    def test_adjacent_b04_like_words_flip_at_the_same_boundary(self):
+        # Synthetic equivalent of B04 cue 5: every start is the previous end,
+        # so the highlight must hand over at the boundary and never accumulate.
+        cue = {"start": 15.02, "end": 17.36,
+               "text": "y ahora tengo que dejarlo pasar y consentirla",
+               "words": [
+                   {"text": "y", "start": 15.02, "end": 15.28},
+                   {"text": "ahora", "start": 15.28, "end": 15.42},
+                   {"text": "tengo", "start": 15.42, "end": 15.66},
+                   {"text": "que", "start": 15.66, "end": 15.84},
+                   {"text": "dejarlo", "start": 15.84, "end": 16.26},
+                   {"text": "pasar", "start": 16.26, "end": 16.52},
+                   {"text": "y", "start": 16.52, "end": 16.72},
+                   {"text": "consentirla", "start": 16.72, "end": 17.36},
+               ]}
+        background, text, _ass = self.rows(cue)
+        rects = ass_rect_events(background)
+        self.assertEqual([(rect["start"], rect["end"]) for rect in rects], [
+            (1502, 1528), (1528, 1542), (1542, 1566), (1566, 1584),
+            (1584, 1626), (1626, 1652), (1652, 1672), (1672, 1736)])
+        # 15.80 s: only `que`; 15.90 s: only `dejarlo`; 16.30 s: only `pasar`;
+        # 16.60 s: only line-2 `y`; 16.80 s: only `consentirla`.
+        for at_cs, expected in ((1580, 3), (1590, 4), (1630, 5),
+                                (1660, 6), (1680, 7)):
+            active = [index for index, rect in enumerate(rects)
+                      if rect["start"] <= at_cs < rect["end"]]
+            self.assertEqual(active, [expected], "at %.2f s" % (at_cs / 100.0))
+        # First four words are on line 1, the last four on line 2; rectangles
+        # never leak to the other line or to earlier words.
+        self.assertEqual([rect["y"] for rect in rects],
+                         [1268.54] * 6 + [1316.54] * 2)
+        self.assertEqual(text[0][9], "y ahora tengo que dejarlo pasar\\Ny consentirla")
+        # No two rectangles are active at the same time and the events tile
+        # the cue exactly (15.02 -> 17.36) with positive durations.
+        for index in range(len(rects) - 1):
+            self.assertEqual(rects[index]["end"], rects[index + 1]["start"])
+        self.assertEqual(rects[0]["start"], 1502)
+        self.assertEqual(rects[-1]["end"], 1736)
+
+    def test_gap_and_trailing_padding_are_plain(self):
+        cue = {"start": 0.0, "end": 3.0, "text": "uno dos tres", "words": [
+            {"text": "uno", "start": 0.4, "end": 0.8},
+            {"text": "dos", "start": 1.5, "end": 1.9},
+            {"text": "tres", "start": 1.9, "end": 2.2},
+        ]}
+        background, text, _ass = self.rows(cue)
+        self.assertEqual([(rect["start"], rect["end"])
+                          for rect in ass_rect_events(background)],
+                         [(40, 80), (150, 190), (190, 220)])
+        # Leading padding (0.00-0.40), the 0.80-1.50 gap and trailing padding
+        # (2.20-3.00) have no layer-0 event at all.
+        self.assertEqual(len(text), 1)
+        self.assertEqual(text[0][1], "0:00:00.00")
+        self.assertEqual(text[0][2], "0:00:03.00")
+
+    def test_overlaps_ties_and_zero_duration_words_are_deterministic(self):
+        cue = {"start": 0.0, "end": 3.0, "text": "a b c d e f", "words": [
+            {"text": "a", "start": 0.0, "end": 1.0},
+            {"text": "b", "start": 0.9, "end": 1.9},   # overlaps a
+            {"text": "c", "start": 1.5, "end": 1.5},   # zero duration
+            {"text": "d", "start": 1.6, "end": 1.4},   # inverted span
+            {"text": "e", "start": 2.0, "end": 2.0},   # zero duration
+            {"text": "f", "start": 2.0, "end": 2.4},
+        ]}
+        background, text, _ass = self.rows(cue)
+        rects = ass_rect_events(background)
+        # a is truncated at b's start; zero/inverted words emit nothing; f
+        # wins the tie with e at 2.00 s.  No event has <=0 duration or overlaps.
+        self.assertEqual([(rect["start"], rect["end"]) for rect in rects],
+                         [(0, 90), (90, 150), (200, 240)])
+        for index in range(len(rects) - 1):
+            self.assertLessEqual(rects[index]["end"], rects[index + 1]["start"])
+        self.assertEqual(text[0][9], "a b c d e f")
+
+        tied = {"start": 0.0, "end": 1.0, "text": "x y", "words": [
+            {"text": "x", "start": 0.0, "end": 0.5},
+            {"text": "y", "start": 0.0, "end": 0.5},
+        ]}
+        background, text, _ass = self.rows(tied)
+        rects = ass_rect_events(background)
+        # Identical starts: only the later word in text order highlights.
+        self.assertEqual([(rect["start"], rect["end"]) for rect in rects],
+                         [(0, 50)])
+        self.assertEqual(text[0][9], "x y")
+        # The surviving rectangle sits on `y` (the second word), not on `x`.
+        self.assertEqual((rects[0]["x"], rects[0]["width"],
+                          rects[0]["y"], rects[0]["height"]),
+                         (537.62, 32.12, 1316.54, 48.0))
+
+    def test_multiline_geometry_puts_the_rectangle_on_the_active_line(self):
+        cue = {"start": 0.0, "end": 1.2,
+               "text": "uno dos tres cuatro cinco seis",
+               "words": [
+                   {"text": "uno", "start": 0.0, "end": 0.2},
+                   {"text": "dos", "start": 0.2, "end": 0.4},
+                   {"text": "tres", "start": 0.4, "end": 0.6},
+                   {"text": "cuatro", "start": 0.6, "end": 0.8},
+                   {"text": "cinco", "start": 0.8, "end": 1.0},
+                   {"text": "seis", "start": 1.0, "end": 1.2},
+               ]}
+        style = {"max_line_chars": 17, "max_lines": 2}
+        background, text, _ass = self.rows(cue, style=style)
+        rects = ass_rect_events(background)
+        self.assertEqual(text[0][9], "uno dos tres\\Ncuatro cinco seis")
+        # Exactly one rectangle per state (no line-2 leak while line 1 plays).
+        self.assertEqual(len(rects), 6)
+        self.assertEqual([(rect["start"], rect["end"]) for rect in rects],
+                         [(0, 20), (20, 40), (40, 60),
+                          (60, 80), (80, 100), (100, 120)])
+        # Three words on each line: line 1 y=1268.54, line 2 y=1316.54; the
+        # block is always one font size (48 px) tall.
+        self.assertEqual([rect["y"] for rect in rects],
+                         [1268.54] * 3 + [1316.54] * 3)
+        self.assertEqual({rect["height"] for rect in rects}, {48.0})
+        self.assertEqual(
+            [round(rect["x"], 2) for rect in rects],
+            [431.51, 501.76, 570.87, 394.07, 507.72, 605.14])
+        self.assertEqual(
+            [round(rect["width"], 2) for rect in rects],
+            [75.59, 74.45, 77.61, 118.98, 102.76, 80.79])
+
+    def test_long_hard_broken_word_gets_one_rectangle_per_line(self):
+        cue = {"start": 0.0, "end": 1.0, "text": "supercalifragilistico",
+               "words": [{"text": "supercalifragilistico",
+                          "start": 0.0, "end": 1.0}]}
+        style = {"max_line_chars": 10, "max_lines": 2}
+        background, text, _ass = self.rows(cue, style=style)
+        self.assertEqual(text[0][9], "supercalif\\Nragilistic o")
+        rects = ass_rect_events(background)
+        # The single word spans both lines: one event interval, two rectangles.
+        self.assertEqual(len(rects), 2)
+        self.assertEqual([(rect["start"], rect["end"]) for rect in rects],
+                         [(0, 100), (0, 100)])
+        self.assertEqual([rect["y"] for rect in rects], [1268.54, 1316.54])
+        self.assertEqual([(rect["x"], rect["width"]) for rect in rects],
+                         [(451.77, 176.46), (447.79, 184.42)])
+
+    def test_font_size_scales_rectangle_and_padding(self):
+        cue = {"start": 0.0, "end": 1.0, "text": "hola mundo", "words": [
+            {"text": "hola", "start": 0.1, "end": 0.5},
+            {"text": "mundo", "start": 0.5, "end": 0.9},
+        ]}
+        background, _text, _ass = self.rows(cue, style={"font_size": 36})
+        rects = ass_rect_events(background)
+        self.assertEqual([(rect["start"], rect["end"]) for rect in rects],
+                         [(10, 50), (50, 90)])
+        # 36 px style: block height 36 (0.70 + 0.30), top 1327.40, baseline
+        # 1352.60; horizontal padding 5.40 px per side.
+        self.assertEqual([(rect["x"], rect["y"], rect["width"], rect["height"])
+                          for rect in rects],
+                         [(462.46, 1327.40, 63.23, 36.0),
+                          (521.69, 1327.40, 95.85, 36.0)])
+
+    def test_duration_clipping_and_style_requirements(self):
+        cue = {"start": 0.0, "end": 3.0, "text": "hola mundo", "words": [
+            {"text": "hola", "start": 0.2, "end": 0.8},
+            {"text": "mundo", "start": 1.5, "end": 2.5},
+        ]}
+        background, text, _ass = self.rows(cue, duration_s=2.0)
+        self.assertEqual([(rect["start"], rect["end"])
+                          for rect in ass_rect_events(background)],
+                         [(20, 80), (150, 200)])
+        self.assertEqual(text[0][2], "0:00:02.00")
+
+        words_cue = {"start": 0.0, "end": 1.0, "text": "hola", "words": [
+            {"text": "hola", "start": 0.0, "end": 1.0}]}
+        with self.assertRaises(st.SubtitleError):
+            st.format_ass([{"start": 0.0, "end": 1.0, "text": "hola"}],
+                          highlight=self.CURRENT)
+        for style in ({"font": "Arial"}, {"alignment": 1}, {"bold": True}):
+            with self.assertRaises(st.SubtitleError, msg=repr(style)):
+                st.format_ass([words_cue], style=style, highlight=self.CURRENT)
+
+    def test_old_modes_unchanged_and_sidecars_stay_byte_identical(self):
+        words = ["uno", "dos", "tres", "cuatro", "seis"]
+        items = [(word, index * 0.2, (index + 1) * 0.2)
+                 for index, word in enumerate(words)]
+        transcript = make_transcript(seg(0.0, 1.0, " ".join(words), items))
+        style = {"max_line_chars": 12, "max_lines": 2, "max_cue_chars": 62,
+                 "min_cue_duration_s": 0.1}
+        tracks = st.build_cue_tracks(transcript, duration_s=1.0, style=style)
+        plain_ass = st.format_ass(tracks, style=style)
+        karaoke_ass = st.format_ass(tracks, style=style,
+                                    highlight={"mode": "karaoke", "color": "#39FF14"})
+        marker_ass = st.format_ass(tracks, style=style, highlight=MarkerFormatTests.MARKER)
+        current_ass = st.format_ass(tracks, style=style, highlight=self.CURRENT)
+        # Legacy modes keep their own renderers: no vector rectangles leak in.
+        self.assertNotIn("\\p1", karaoke_ass)
+        self.assertNotIn("\\p1", marker_ass)
+        self.assertIn("{\\1c&H14FF39&}", karaoke_ass)
+        self.assertIn("\\bord12", marker_ass)
+        self.assertIn("\\p1", current_ass)
+        # The layer-1 lettering of marker_current is the plain formatter's text
+        # event, only moved to layer 1 (same times, same wrap, same escapes).
+        plain_rows = ass_dialogues(plain_ass)
+        current_rows = ass_dialogues(current_ass)
+        current_text = [row for row in current_rows if row[0] == "1"]
+        self.assertEqual(len(plain_rows), len(current_text))
+        self.assertEqual([row[1:] for row in plain_rows],
+                         [row[1:] for row in current_text])
+
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        plain = st.write_caption_files(tracks, os.path.join(handle.name, "plain"),
+                                       style=style, want_ass=True, duration_s=1.0)
+        current = st.write_caption_files(tracks, os.path.join(handle.name, "current"),
+                                         style=style, want_ass=True,
+                                         duration_s=1.0, highlight=self.CURRENT)
+        self.assertEqual(read_bytes(plain["srt"]), read_bytes(current["srt"]))
+        self.assertEqual(read_bytes(plain["vtt"]), read_bytes(current["vtt"]))
+        self.assertNotEqual(read_bytes(plain["ass"]), read_bytes(current["ass"]))
+        self.assertIn("\\p1", read_text(current["ass"]))
+        self.assertNotIn("\\p1", read_text(plain["ass"]))
+        # Same input renders the same bytes (deterministic layout).
+        self.assertEqual(current_ass,
+                         st.format_ass(tracks, style=style, highlight=self.CURRENT))
 
 
 # --------------------------------------------------------------------------
