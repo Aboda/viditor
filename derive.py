@@ -7,9 +7,12 @@ captions (SRT/VTT sidecars, an ASS burn, or both).  The working master and the
 ASR transcript are verified by SHA-256 before anything is written; captions are
 built by subtitles.py; cuts are done with one ffmpeg filter graph over one
 input (trim/atrim, setpts/asetpts, concat).  An optional
-``captions.highlight`` (currently karaoke with a #RRGGBB colour) adds
-progressive word colouring to the ASS burn only; SRT/VTT stay plain.  No LUT is
-applied and no raw or review media is read.
+``captions.highlight`` adds progressive word highlighting to the ASS burn only
+(``karaoke`` recolours spoken-word fill; ``marker`` paints a highlighter
+background behind spoken words while the lettering stays white); SRT/VTT stay
+plain.  An optional top-level ``audio`` object (``{"gain_db": number}``) applies
+linear gain to the output audio before AAC; absent/null means unity gain.  No
+LUT is applied and no raw or review media is read.
 
 Outputs (in --out-dir):
   video.mp4                    only when render_video is true (H.264 High, AAC)
@@ -68,7 +71,9 @@ BITRATE_RE = re.compile(r"^[0-9]+[kKmM]?$")
 AUDIO_CODEC_NAME = "aac"
 
 CAPTION_MODES = ("sidecar", "burn", "burn+sidecar")
-HIGHLIGHT_MODES = ("karaoke",)
+HIGHLIGHT_MODES = ("karaoke", "marker")
+AUDIO_MIN_GAIN_DB = -24.0
+AUDIO_MAX_GAIN_DB = 48.0
 X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
                 "medium", "slow", "slower", "veryslow", "placebo")
 ENCODE_KEYS = ("width", "height", "fps", "vcodec", "preset", "crf", "gop",
@@ -234,7 +239,14 @@ def derivative_determinant(recipe):
         elif isinstance(raw_highlight, dict):
             captions["highlight"] = {"mode": raw_highlight.get("mode"),
                                      "color": raw_highlight.get("color")}
-    return {
+    audio = recipe.get("audio")
+    if audio is not None:
+        if isinstance(audio, dict):
+            # Project only the contract field (extra keys are ignored, matching
+            # the Go struct and operator helper).  Null/absent audio is omitted
+            # entirely so v1/v2/v3 canonical JSON and ids stay unchanged.
+            audio = {"gain_db": audio.get("gain_db")}
+    determinant = {
         "set_id": recipe.get("set_id"),
         "treatment_id": recipe.get("treatment_id"),
         "source": {
@@ -249,6 +261,9 @@ def derivative_determinant(recipe):
         "encode": recipe.get("encode"),
         "captions": captions,
     }
+    if audio is not None:
+        determinant["audio"] = audio
+    return determinant
 
 
 def compute_derivative_id(recipe):
@@ -376,6 +391,28 @@ def _validate_captions(captions, render_video):
     return normalized
 
 
+def _validate_audio(audio, render_video):
+    """Validate the optional top-level audio gain object.
+
+    ``{"gain_db": number}`` applies linear gain to the output audio.  Absent or
+    null means unity gain and is omitted from the determinant.  Extra keys are
+    ignored and only gain_db enters the determinant, matching the Go struct and
+    operator helper.  Audio only exists on a rendered video, so a non-null
+    object on a caption-only recipe is refused.
+    """
+    if audio is None:
+        return None
+    _require(render_video,
+             "audio: render_video:false has no audio output, so audio.gain_db is invalid")
+    _require(isinstance(audio, dict), "audio: must be an object or null")
+    _require("gain_db" in audio, "audio.gain_db: required")
+    gain = _number(audio["gain_db"], "audio.gain_db")
+    _require(AUDIO_MIN_GAIN_DB <= gain <= AUDIO_MAX_GAIN_DB,
+             "audio.gain_db: must be between %g and %g dB"
+             % (AUDIO_MIN_GAIN_DB, AUDIO_MAX_GAIN_DB))
+    return {"gain_db": gain}
+
+
 def validate_recipe(recipe):
     """Validate a requested coreback.derivative/v1 recipe.
 
@@ -467,6 +504,7 @@ def validate_recipe(recipe):
         _require(encode is None,
                  "encode: must be null when render_video is false")
     captions = _validate_captions(recipe["captions"], render_video)
+    audio = _validate_audio(recipe.get("audio"), render_video)
 
     target = round(sum(item["out_s"] - item["in_s"] for item in ranges), 6)
     _require(target > 0, "edit.ranges: total duration must be positive")
@@ -489,6 +527,7 @@ def validate_recipe(recipe):
         "language": captions["language"] if captions else None,
         "style": captions["style"] if captions else None,
         "highlight": captions.get("highlight") if captions else None,
+        "audio": audio,
         "offset_s": captions["offset_s"] if captions else 0.0,
         "sidecar": bool(captions and captions["mode"] in ("sidecar", "burn+sidecar")),
         "burn": bool(captions and captions["mode"] in ("burn", "burn+sidecar")),
@@ -511,10 +550,13 @@ def validate_recipe(recipe):
 def build_comment(ctx):
     ranges = ",".join("%.3f-%.3f" % (item["in_s"], item["out_s"])
                       for item in ctx["ranges"])
-    return ("coreback derivative %s; set %s; treatment %s; working master sha256 %s; "
-            "ranges %s; captions %s"
-            % (ctx["derivative_id"], ctx["set_id"], ctx["treatment_id"],
-               ctx["source_sha256"], ranges, ctx["mode"] or "off"))
+    comment = ("coreback derivative %s; set %s; treatment %s; working master sha256 %s; "
+               "ranges %s; captions %s"
+               % (ctx["derivative_id"], ctx["set_id"], ctx["treatment_id"],
+                  ctx["source_sha256"], ranges, ctx["mode"] or "off"))
+    if ctx.get("audio"):
+        comment += "; audio gain %+.2f dB" % ctx["audio"]["gain_db"]
+    return comment
 
 
 # --------------------------------------------------------------------------
@@ -738,8 +780,16 @@ def build_filter(ctx):
         "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
     ])
     parts.append("[vcat]%s[v]" % ",".join(video_chain))
-    parts.append("[acat]aresample=48000:async=1:first_pts=0,"
-                 "aformat=sample_fmts=fltp:channel_layouts=stereo[aud]")
+    audio_chain = []
+    if ctx.get("audio"):
+        # Linear peak-safe gain chosen in the immutable recipe, applied before
+        # the AAC encode.  Omitted entirely for old recipes (unity gain).
+        audio_chain.append("volume=%sdB" % _num(ctx["audio"]["gain_db"]))
+    audio_chain.extend([
+        "aresample=48000:async=1:first_pts=0",
+        "aformat=sample_fmts=fltp:channel_layouts=stereo",
+    ])
+    parts.append("[acat]%s[aud]" % ",".join(audio_chain))
     return ";".join(parts)
 
 
@@ -1071,8 +1121,39 @@ def _recorded_outputs_intact(old, out_dir, ctx):
     return _outputs_match_entries(old.get("outputs"), out_dir, ctx)
 
 
+EBUR128_I_RE = re.compile(r"^\s*I:\s+(-?\d+(?:\.\d+)?)\s+LUFS\s*$", re.M)
+EBUR128_PEAK_RE = re.compile(r"^\s*Peak:\s+(-?\d+(?:\.\d+)?)\s+dBFS\s*$", re.M)
+
+
+def _measure_audio_levels(ffmpeg, path):
+    """Measure decoded output integrated loudness and true peak via ebur128."""
+    if not ffmpeg or not os.path.isfile(path):
+        return None
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-i", path, "-vn",
+           "-af", "ebur128=peak=true", "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=180)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    ints = EBUR128_I_RE.findall(output)
+    peaks = EBUR128_PEAK_RE.findall(output)
+    if not ints or not peaks:
+        return None
+    try:
+        return {
+            "output_integrated_lufs": round(float(ints[-1]), 2),
+            "output_true_peak_dbfs": round(float(peaks[-1]), 2),
+        }
+    except ValueError:
+        return None
+
+
 def collect_verification(ctx, prep, out_dir, ffprobe, version, old_result=None,
-                         verify_only=False):
+                         verify_only=False, ffmpeg=None):
     """Verify all expected outputs; returns (verification, outputs, all_ok)."""
     checks = dict(prep["checks"])
     outputs = {}
@@ -1084,6 +1165,18 @@ def collect_verification(ctx, prep, out_dir, ffprobe, version, old_result=None,
         if video_entry is not None:
             outputs["video"] = video_entry
         verification.update(video_info)
+        if ctx.get("audio"):
+            levels = _measure_audio_levels(
+                ffmpeg, os.path.join(out_dir, "video.mp4"))
+            audio_info = {"gain_db": ctx["audio"]["gain_db"]}
+            if levels is not None:
+                audio_info.update(levels)
+                checks["audio_gain_measured"] = True
+                checks["audio_no_clipping"] = levels["output_true_peak_dbfs"] < 0.0
+            else:
+                checks["audio_gain_measured"] = False
+                checks["audio_no_clipping"] = False
+            verification["audio"] = audio_info
     if ctx["captions"] is not None:
         verification["cue_count"] = len(prep["cues"])
     if ctx["sidecar"]:
@@ -1177,8 +1270,11 @@ def _command_log_text(ctx, version, command, out_dir, source_input,
     lines.append("captions %s%s" % (ctx["mode"] or "off",
                                     (" language %s" % ctx["language"]) if ctx["language"] else ""))
     if ctx.get("highlight"):
-        lines.append("highlight %s %s (burned ASS word colours)"
+        lines.append("highlight %s %s (burned ASS word highlight)"
                      % (ctx["highlight"]["mode"], ctx["highlight"]["color"]))
+    if ctx.get("audio"):
+        lines.append("audio gain %+.2f dB (linear volume before AAC)"
+                     % ctx["audio"]["gain_db"])
     lines.append("cwd: %s" % out_dir)
     lines.append("")
     lines.append("## video")
@@ -1320,7 +1416,8 @@ def render(ctx, prep, out_dir, ffmpeg, ffprobe, version, rendered_by):
             fh.write("no ffmpeg encode: render_video is false (captions sidecar only)\n")
 
     verification, outputs, all_ok = collect_verification(
-        ctx, prep, out_dir, ffprobe, version, old_result=None, verify_only=False)
+        ctx, prep, out_dir, ffprobe, version, old_result=None, verify_only=False,
+        ffmpeg=ffmpeg)
     doc = _result_doc(ctx, rendered_by, version, ffmpeg, started_at, t0,
                       command, inputs, verification, outputs, all_ok,
                       out_dir=out_dir)
@@ -1340,7 +1437,8 @@ def verify_only(ctx, prep, out_dir, ffmpeg, ffprobe, version, rendered_by,
         if isinstance(old_render, dict) and isinstance(old_render.get("command"), list):
             old_command = list(old_render["command"])
     verification, outputs, all_ok = collect_verification(
-        ctx, prep, out_dir, ffprobe, version, old_result=old_result, verify_only=True)
+        ctx, prep, out_dir, ffprobe, version, old_result=old_result, verify_only=True,
+        ffmpeg=ffmpeg)
     doc = _result_doc(ctx, rendered_by, version, ffmpeg, started_at, t0,
                       old_command, prep["inputs"], verification, outputs, all_ok,
                       reused=True, out_dir=out_dir)
@@ -1382,6 +1480,8 @@ def print_dry_run(ctx, prep, ffmpeg, out_dir):
                   % (ctx["highlight"]["mode"], ctx["highlight"]["color"]))
     else:
         print("captions: off")
+    if ctx.get("audio"):
+        print("audio gain: %+.2f dB (linear gain before AAC)" % ctx["audio"]["gain_db"])
     if ctx["render_video"]:
         command = build_command(ffmpeg, source["path"],
                                 os.path.join(out_dir, "video.mp4"), ctx)

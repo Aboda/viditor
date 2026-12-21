@@ -133,6 +133,31 @@ def ass_word_states(payload):
     return states, plain
 
 
+def ass_marker_states(payload):
+    """Decode a marker layer into [(word, is_highlighted), ...].
+
+    The background layer uses \\3a alpha switches: H00 means the word has an
+    opaque green outline (highlighter visible), HFF means fully transparent.
+    """
+    tag = re.compile(r"\{[^}]*\}")
+    states = []
+    opaque = False
+    pos = 0
+    for match in tag.finditer(payload):
+        chunk = payload[pos:match.start()].replace("\\N", " ")
+        for word in chunk.split():
+            states.append((word, opaque))
+        block = match.group(0)
+        if "\\3a&H00&" in block:
+            opaque = True
+        if "\\3a&HFF&" in block:
+            opaque = False
+        pos = match.end()
+    for word in payload[pos:].replace("\\N", " ").split():
+        states.append((word, opaque))
+    return states
+
+
 def srt_ms(stamp):
     hours, minutes, rest = stamp.split(":")
     seconds, millis = rest.split(",")
@@ -1541,6 +1566,146 @@ class KaraokeFormatTests(unittest.TestCase):
         self.assertNotIn("\\1c", st.format_ass(tracks))
         self.assertEqual(st.format_srt(tracks), st.format_srt(cues))
         self.assertEqual(st.format_vtt(tracks), st.format_vtt(cues))
+
+
+class MarkerFormatTests(unittest.TestCase):
+    MARKER = {"mode": "marker", "color": "#39FF14"}
+    GREEN = "14FF39"
+
+    def test_default_highlight_is_marker_and_both_modes_resolve(self):
+        self.assertEqual(st.DEFAULT_HIGHLIGHT,
+                         {"mode": "marker", "color": "#39FF14"})
+        self.assertEqual(st.resolve_highlight(st.DEFAULT_HIGHLIGHT), self.MARKER)
+        self.assertEqual(st.resolve_highlight(
+            {"mode": "marker", "color": "#39ff14", "ignored": True}),
+            {"mode": "marker", "color": "#39FF14"})
+        self.assertEqual(st.resolve_highlight(
+            {"mode": "karaoke", "color": "#39FF14"}),
+            {"mode": "karaoke", "color": "#39FF14"})
+        self.assertEqual(st.HIGHLIGHT_MODES, ("karaoke", "marker"))
+
+    def marker_rows(self, cue, style=None, **kwargs):
+        rows = ass_dialogues(st.format_ass([cue], style=style,
+                                            highlight=self.MARKER, **kwargs))
+        return ([row for row in rows if row[0] == "0"],
+                [row for row in rows if row[0] == "1"])
+
+    def test_marker_is_background_only_and_keeps_text_white_and_plain(self):
+        cue = {"start": 0.0, "end": 2.0, "text": "hola mundo verde", "words": [
+            {"text": "hola", "start": 0.5, "end": 1.0},
+            {"text": "mundo", "start": 1.0, "end": 1.5},
+            {"text": "verde", "start": 1.5, "end": 1.8},
+        ]}
+        background, text = self.marker_rows(cue)
+        # The lettering is one unchanged plain Dialogue event for the whole cue:
+        # no interior colour tags, no word-state recolouring.
+        self.assertEqual(len(text), 1)
+        self.assertEqual((text[0][1], text[0][2], text[0][9]),
+                         ("0:00:00.00", "0:00:02.00", "hola mundo verde"))
+        self.assertNotIn("\\1c", text[0][9])
+
+        # No marker before the first word; the background starts at 0.50 s and
+        # grows/continues behind previously spoken words.
+        self.assertEqual([(row[1], row[2]) for row in background], [
+            ("0:00:00.50", "0:00:01.00"),
+            ("0:00:01.00", "0:00:01.50"),
+            ("0:00:01.50", "0:00:02.00"),
+        ])
+        want = [
+            [("hola", True), ("mundo", False), ("verde", False)],
+            [("hola", True), ("mundo", True), ("verde", False)],
+            [("hola", True), ("mundo", True), ("verde", True)],
+        ]
+        for row, expected in zip(background, want):
+            self.assertEqual(ass_marker_states(row[9]), expected)
+            payload = row[9]
+            self.assertIn("\\bord12", payload)          # 48 px * 0.25 marker padding
+            self.assertIn("\\1a&HFF&", payload)          # transparent interior
+            self.assertIn("\\shad0", payload)
+            self.assertNotIn("\\1c", payload)            # never recolours letter fill
+            self.assertIn("\\3c&H%s&" % self.GREEN, payload)
+        # The last row has all spoken words in green background and no reset.
+        self.assertNotIn("\\3a&HFF&", background[-1][9].split("\\3c&H" + self.GREEN + "&", 1)[1])
+
+    def test_marker_previous_word_stays_highlighted_after_next_starts(self):
+        cue = {"start": 0.0, "end": 2.0, "text": "uno dos tres", "words": [
+            {"text": "uno", "start": 0.0, "end": 0.5},
+            {"text": "dos", "start": 0.5, "end": 1.0},
+            {"text": "tres", "start": 1.0, "end": 1.4},
+        ]}
+        background, text = self.marker_rows(cue)
+        self.assertEqual(len(text), 1)
+        self.assertEqual([ass_marker_states(row[9]) for row in background], [
+            [("uno", True), ("dos", False), ("tres", False)],
+            [("uno", True), ("dos", True), ("tres", False)],
+            [("uno", True), ("dos", True), ("tres", True)],
+        ])
+
+    def test_marker_resets_to_transparent_on_a_new_line(self):
+        # ASS override state carries across \N.  When line 1 is fully spoken
+        # but line 2 is still unspoken, the background layer must emit an
+        # explicit transparent-outline reset for line 2 (regression caught by
+        # the B04 sample review).
+        cue = {"start": 0.0, "end": 1.2, "text": "uno dos tres cuatro cinco seis",
+               "words": [
+                   {"text": "uno", "start": 0.0, "end": 0.2},
+                   {"text": "dos", "start": 0.2, "end": 0.4},
+                   {"text": "tres", "start": 0.4, "end": 0.6},
+                   {"text": "cuatro", "start": 0.6, "end": 0.8},
+                   {"text": "cinco", "start": 0.8, "end": 1.0},
+                   {"text": "seis", "start": 1.0, "end": 1.2},
+               ]}
+        style = {"max_line_chars": 17, "max_lines": 2}
+        background, text = self.marker_rows(cue, style=style)
+        self.assertEqual(len(text), 1)
+        self.assertIn("\\N", text[0][9])
+        row = next(row for row in background if row[1] == "0:00:00.40")
+        self.assertEqual(ass_marker_states(row[9]), [
+            ("uno", True), ("dos", True), ("tres", True),
+            ("cuatro", False), ("cinco", False), ("seis", False),
+        ])
+        self.assertIn("\\3a&HFF&", row[9].split("\\N", 1)[1])
+
+    def test_marker_padding_scales_and_sidecars_stay_byte_identical(self):
+        words = ["uno", "dos", "tres", "cuatro", "seis"]
+        items = [(word, index * 0.2, (index + 1) * 0.2)
+                 for index, word in enumerate(words)]
+        transcript = make_transcript(seg(0.0, 1.0, " ".join(words), items))
+        style = {"font_size": 36, "max_line_chars": 12, "max_lines": 2,
+                 "max_cue_chars": 62, "min_cue_duration_s": 0.1}
+        tracks = st.build_cue_tracks(transcript, duration_s=1.0, style=style)
+        rows = ass_dialogues(st.format_ass(tracks, style=style,
+                                           highlight=self.MARKER))
+        background = [row for row in rows if row[0] == "0"]
+        text = [row for row in rows if row[0] == "1"]
+        self.assertTrue(background)
+        self.assertEqual(len(text), 1)
+        self.assertIn("\\bord9", background[0][9])  # 36 px * 0.25, rounded
+        self.assertNotIn("\\1c", text[0][9])
+        # Text rows reproduce the exact plain wrap; only the background is new.
+        stripped_bg = re.sub(r"\{[^}]*\}", "", background[-1][9])
+        self.assertEqual(stripped_bg, text[0][9])
+        self.assertIn("\\N", text[0][9])
+
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        plain = st.write_caption_files(tracks, os.path.join(handle.name, "plain"),
+                                       style=style, want_ass=True, duration_s=1.0)
+        marked = st.write_caption_files(tracks, os.path.join(handle.name, "marked"),
+                                        style=style, want_ass=True, duration_s=1.0,
+                                        highlight=self.MARKER)
+        self.assertEqual(read_bytes(plain["srt"]), read_bytes(marked["srt"]))
+        self.assertEqual(read_bytes(plain["vtt"]), read_bytes(marked["vtt"]))
+        self.assertNotEqual(read_bytes(plain["ass"]), read_bytes(marked["ass"]))
+        self.assertIn("\\3c&H%s&" % self.GREEN, read_text(marked["ass"]))
+        self.assertNotIn("\\3c&H%s&" % self.GREEN, read_text(plain["ass"]))
+
+    def test_marker_requires_word_spans_and_is_validated(self):
+        with self.assertRaises(st.SubtitleError):
+            st.format_ass([{"start": 0.0, "end": 1.0, "text": "hola"}],
+                          highlight=self.MARKER)
+        with self.assertRaises(st.SubtitleError):
+            st.resolve_highlight({"mode": "highlighter", "color": "#39FF14"})
 
 
 # --------------------------------------------------------------------------

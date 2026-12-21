@@ -240,20 +240,31 @@ closer to picture centre than v1's 220 px). v1 and v2 recipes already in R2 keep
 their embedded styles and remain valid; style changes create a new derivative
 id.
 
-An optional `captions.highlight` object (`{"mode":"karaoke","color":"#39FF14"}`)
-adds **progressive karaoke** to a burn or burn+sidecar recipe. Each word starts
-white and switches to the highlight colour at its spoken start, staying that
-colour for the rest of the cue; unspoken words stay white. The colour state is
-baked into the ASS/MP4 via timed Dialogue events and inline `\1c` fills, so no
-platform caption renderer is needed. Cue text, order, punctuation, wrapping and
-timing do not change; SRT/VTT stay plain text and do not carry styling.
-Martha fills the green karaoke object by default for new burn requests.
+An optional `captions.highlight` object
+(`{"mode":"marker","color":"#39FF14"}` by default) adds progressive
+highlighting to a burn or burn+sidecar recipe. In **marker** mode the white
+lettering and purple contour stay unchanged; each spoken word gets a green
+highlighter area behind it at its spoken start, staying for the rest of the cue,
+while unspoken words have no marker. The background is baked into ASS/MP4 as a
+thick green outline layer below the lettering via timed Dialogue events, so no
+platform caption renderer is needed. The legacy **`karaoke`** mode is still
+accepted: it recolours the letter fill green instead. Cue text, order,
+punctuation, wrapping and timing do not change; SRT/VTT stay plain text and do
+not carry styling. Martha fills the green marker object by default for new burn
+requests.
+
+An optional top-level `audio` object (`{"gain_db": 28.6}` for the follow-up B04
+sample) applies linear gain to the output audio before AAC; absent/null is
+unity. It is valid only with `render_video:true`; `derive.py` verifies the
+decoded true peak (must be below 0 dBFS) and integrated loudness when audio is
+present. There is no automatic normalisation or limiter.
 
 The real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
-§10–§12: the v1/v2 history, full-master Spanish sidecars, and the v3 32.4 s B04
-sample (`d-65879d98265a29af`; 11 cues; 972 frames) with the purple contour and
-progressive green karaoke burned into the video. The owner's final caption
-brief is `projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md`.
+§10–§13: the v1/v2 history, full-master Spanish sidecars, the v3 karaoke sample
+(`d-65879d98265a29af`) and the marker-highlight/louder-audio B04 follow-up
+(`d-d3d2163a5cab7d1e`; 11 cues; 972 frames). The owner's caption briefs are
+`projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md` and the current review
+record in `SUBTITLES-AND-DERIVATIVES.md` §13.
 `render.py` and `edition.json` remain the older single-source editorial path;
 they do not enforce a working-master source or burn captions.
 

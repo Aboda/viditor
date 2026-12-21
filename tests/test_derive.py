@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -405,6 +406,27 @@ def v3_karaoke_recipe(base=None):
 
 SAMPLE_B04_V3 = v3_karaoke_recipe()
 
+
+def marker_recipe(audio_gain_db=None):
+    """B04 style v3 + marker highlight, optionally with an audio gain."""
+    recipe = json.loads(json.dumps(SAMPLE_B04))
+    recipe["captions"]["style"]["name"] = "shorts_portrait_v3"
+    recipe["captions"]["style"]["outline_color"] = "#D24DFF"
+    recipe["captions"]["highlight"] = {"mode": "marker", "color": "#39FF14"}
+    recipe["title"] = "B04 — El espectáculo es el esposo (marker highlight)"
+    recipe["notes"] = "follow-up test vector: marker highlight%s." % (
+        "" if audio_gain_db is None else " plus +%s dB audio gain" % audio_gain_db)
+    if audio_gain_db is not None:
+        recipe["audio"] = {"gain_db": audio_gain_db}
+        recipe["derivative_id"] = "d-d3d2163a5cab7d1e"
+    else:
+        recipe["derivative_id"] = "d-784aa1223fc7f0e8"
+    return recipe
+
+
+SAMPLE_B04_MARKER = marker_recipe()
+SAMPLE_B04_MARKER_AUDIO = marker_recipe(28.6)
+
 PLAIN_SOURCE_SHA = "a" * 64
 PLAIN_TRANSCRIPT_SHA = "d" * 64
 PLAIN_MEDIA_ID = "c" * 64
@@ -532,6 +554,50 @@ class DerivativeIdTests(unittest.TestCase):
         self.assertEqual(len(canonical.encode("utf-8")), 1306)
         self.assertIn('"in_s":379.441', canonical)
         self.assertIn('"fps":30', canonical)
+
+    def test_marker_and_audio_vectors_and_optional_determinants(self):
+        marker = json.loads(json.dumps(SAMPLE_B04_MARKER))
+        self.assertEqual(derive.compute_derivative_id(marker), "d-784aa1223fc7f0e8")
+        ctx = derive.validate_recipe(marker)
+        self.assertEqual(ctx["highlight"], {"mode": "marker", "color": "#39FF14"})
+        self.assertIsNone(ctx["audio"])
+        self.assertNotIn("audio", derive.derivative_determinant(marker))
+        self.assertIn('"highlight":{"color":"#39FF14","mode":"marker"}',
+                      derive.canonical_json(derive.derivative_determinant(marker)))
+
+        audio = json.loads(json.dumps(SAMPLE_B04_MARKER_AUDIO))
+        self.assertEqual(derive.compute_derivative_id(audio), "d-d3d2163a5cab7d1e")
+        ctx = derive.validate_recipe(audio)
+        self.assertEqual(ctx["audio"], {"gain_db": 28.6})
+        canonical = derive.canonical_json(derive.derivative_determinant(audio))
+        self.assertTrue(canonical.startswith(
+            '{"audio":{"gain_db":28.6},"captions":{"highlight":{"color":"#39FF14","mode":"marker"}'),
+            canonical[:180])
+        # audio absent and null both mean no gain and keep the exact old canonical
+        for base in (SAMPLE_B04, SAMPLE_B04_V3, SAMPLE_B04_MARKER):
+            plain = json.loads(json.dumps(base))
+            with_null = json.loads(json.dumps(base))
+            with_null["audio"] = None
+            self.assertEqual(derive.compute_derivative_id(plain),
+                             derive.compute_derivative_id(with_null))
+            self.assertEqual(derive.canonical_json(derive.derivative_determinant(plain)),
+                             derive.canonical_json(derive.derivative_determinant(with_null)))
+            self.assertIsNone(derive.validate_recipe(with_null)["audio"])
+        # Only gain_db enters the determinant; extra audio keys are ignored.
+        extra = json.loads(json.dumps(audio))
+        extra["audio"]["note"] = "ignored"
+        self.assertEqual(derive.compute_derivative_id(extra),
+                         "d-d3d2163a5cab7d1e")
+        self.assertEqual(derive.canonical_json(derive.derivative_determinant(extra)),
+                         canonical)
+        louder = json.loads(json.dumps(audio))
+        louder["audio"]["gain_db"] = 28.5
+        self.assertNotEqual(derive.compute_derivative_id(louder),
+                            "d-d3d2163a5cab7d1e")
+        recolored = json.loads(json.dumps(marker))
+        recolored["captions"]["highlight"]["mode"] = "karaoke"
+        recolored["derivative_id"] = derive.compute_derivative_id(recolored)
+        self.assertEqual(recolored["derivative_id"], "d-65879d98265a29af")
 
     def test_excluded_fields_do_not_change_the_id(self):
         base = derive.compute_derivative_id(SAMPLE_B04)
@@ -773,6 +839,56 @@ class RecipeValidationTests(unittest.TestCase):
         ctx = derive.validate_recipe(recipe)
         self.assertFalse(ctx["render_video"])
         self.assertIsNone(ctx["encode"])
+
+    def test_audio_gain_validation_projection_and_filter(self):
+        recipe = plain_recipe()
+        recipe["audio"] = {"gain_db": 28.6}
+        reseal(recipe)
+        ctx = derive.validate_recipe(recipe)
+        self.assertEqual(ctx["audio"], {"gain_db": 28.6})
+        chain = derive.build_filter(ctx)
+        self.assertIn("[acat]volume=28.6dB,aresample=48000", chain)
+        # No audio object keeps the old filter graph (no volume filter).
+        self.assertNotIn("volume=", derive.build_filter(
+            derive.validate_recipe(plain_recipe())))
+
+        with_null = plain_recipe()
+        with_null["audio"] = None
+        reseal(with_null)
+        self.assertEqual(derive.compute_derivative_id(plain_recipe()),
+                         derive.compute_derivative_id(with_null))
+        self.assertIsNone(derive.validate_recipe(with_null)["audio"])
+        extra = json.loads(json.dumps(recipe))
+        extra["audio"]["ignored"] = True
+        reseal(extra)
+        self.assertEqual(derive.compute_derivative_id(extra),
+                         derive.compute_derivative_id(recipe))
+        self.assertEqual(derive.validate_recipe(extra)["audio"], {"gain_db": 28.6})
+
+        self.assertRefused("audio: must be an object",
+                           lambda r: r.__setitem__("audio", "loud"))
+        self.assertRefused("audio.gain_db: required",
+                           lambda r: r.__setitem__("audio", {}))
+        self.assertRefused("audio.gain_db",
+                           lambda r: r.__setitem__("audio", {"gain_db": True}))
+        self.assertRefused("audio.gain_db",
+                           lambda r: r.__setitem__("audio", {"gain_db": "loud"}))
+        self.assertRefused("audio.gain_db",
+                           lambda r: r.__setitem__("audio", {"gain_db": 48.1}))
+        self.assertRefused("audio.gain_db",
+                           lambda r: r.__setitem__("audio", {"gain_db": -24.1}))
+        side = plain_recipe()
+        side["render_video"] = False
+        side["encode"] = None
+        side["captions"]["mode"] = "sidecar"
+        side["audio"] = {"gain_db": 1.0}
+        reseal(side)
+        with self.assertRaises(derive.DeriveError) as caught:
+            derive.validate_recipe(side)
+        self.assertIn("audio:", str(caught.exception).lower())
+        side["audio"] = None
+        reseal(side)
+        self.assertIsNone(derive.validate_recipe(side)["audio"])
         self.assertTrue(ctx["sidecar"])
 
     def test_notes_created_by_created_at_are_optional_and_excluded(self):
@@ -815,6 +931,7 @@ class DeriveRenderTests(unittest.TestCase):
         cls.off_recipe = cls.make_recipe("off")
         cls.burn_recipe = cls.make_recipe("burn+sidecar")
         cls.karaoke_recipe = cls.make_recipe("burn+sidecar", highlight=True)
+        cls.audio_recipe = cls.make_recipe("off", audio_gain_db=-6.0)
         cls.side_recipe = cls.make_recipe(
             "sidecar", render_video=False,
             ranges=[{"in_s": 0.0, "out_s": cls.source_duration}])
@@ -822,18 +939,20 @@ class DeriveRenderTests(unittest.TestCase):
         cls.off_out = os.path.join(cls.tmp, "out-off")
         cls.burn_out = os.path.join(cls.tmp, "out-burn")
         cls.karaoke_out = os.path.join(cls.tmp, "out-karaoke")
+        cls.audio_out = os.path.join(cls.tmp, "out-audio")
         cls.side_out = os.path.join(cls.tmp, "out-side")
         cls.burn_only_out = os.path.join(cls.tmp, "out-burn-only")
         cls.proc_off = cls.make("off", cls.off_recipe, cls.off_out)
         cls.proc_burn = cls.make("burn+sidecar", cls.burn_recipe, cls.burn_out)
         cls.proc_karaoke = cls.make("karaoke", cls.karaoke_recipe, cls.karaoke_out)
+        cls.proc_audio = cls.make("audio", cls.audio_recipe, cls.audio_out)
         cls.proc_side = cls.make("sidecar", cls.side_recipe, cls.side_out)
         cls.proc_burn_only = cls.make("burn", cls.burn_only_recipe, cls.burn_only_out)
         cls.proc_empty_verify = cls.verify_empty()
 
     @classmethod
     def make_recipe(cls, mode, render_video=True, ranges=None, title=None,
-                    highlight=False):
+                    highlight=False, audio_gain_db=None):
         recipe = {
             "schema": "coreback.derivative/v1",
             "set_id": cls.set_id,
@@ -872,6 +991,8 @@ class DeriveRenderTests(unittest.TestCase):
             if highlight:
                 recipe["captions"]["highlight"] = {"mode": "karaoke",
                                                     "color": "#39FF14"}
+        if audio_gain_db is not None:
+            recipe["audio"] = {"gain_db": audio_gain_db}
         recipe["derivative_id"] = derive.compute_derivative_id(recipe)
         return recipe
 
@@ -1528,6 +1649,47 @@ class DeriveRenderTests(unittest.TestCase):
         self.assertLess(cue2_after_es[0], all_cue2[0], "green did not grow through cue 2")
         self.assertGreater(cue2_after_es[1], all_cue2[1], "white did not shrink through cue 2")
         self.assertLess(all_cue2[1], 120, "all-spoken cue 2 should have almost no white fill")
+
+    def audio_volumes(self, path):
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i", path, "-vn",
+             "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
+        mean = re.search(r"mean_volume:\s*(-?[\d.]+) dB", proc.stderr)
+        peak = re.search(r"max_volume:\s*(-?[\d.]+) dB", proc.stderr)
+        self.assertIsNotNone(mean, proc.stderr[-1000:])
+        self.assertIsNotNone(peak, proc.stderr[-1000:])
+        return float(mean.group(1)), float(peak.group(1))
+
+    def test_25_audio_gain_is_applied_measured_and_checked(self):
+        self.assertEqual(self.proc_audio.returncode, 0,
+                         self.proc_audio.stdout + "\n" + self.proc_audio.stderr)
+        doc = self.result(self.audio_out)
+        self.assertEqual(doc["status"], "ready")
+        self.assertTrue(doc["verification"]["all_ok"])
+        self.assertEqual(self.failed_checks(doc), [])
+        self.assertEqual(doc["verification"]["audio"]["gain_db"], -6.0)
+        self.assertTrue(doc["verification"]["checks"]["audio_gain_measured"])
+        self.assertTrue(doc["verification"]["checks"]["audio_no_clipping"])
+        peak = doc["verification"]["audio"]["output_true_peak_dbfs"]
+        self.assertLess(peak, 0.0)
+        self.assertGreater(peak, -24.0)
+        self.assertIn("volume=-6dB", " ".join(doc["render"]["command"]))
+        off_mean, off_peak = self.audio_volumes(
+            os.path.join(self.off_out, "video.mp4"))
+        gain_mean, gain_peak = self.audio_volumes(
+            os.path.join(self.audio_out, "video.mp4"))
+        self.assertAlmostEqual(gain_mean - off_mean, -6.0, delta=0.6,
+                               msg="mean dB changed by %.2f (off %.2f -> %.2f)"
+                                   % (gain_mean - off_mean, off_mean, gain_mean))
+        self.assertAlmostEqual(gain_peak - off_peak, -6.0, delta=0.6)
+        self.assertLess(gain_peak, 0.0, "gained audio must not clip")
+        # Recipes without audio keep the old verification shape and filter.
+        off_doc = self.result(self.off_out)
+        self.assertNotIn("gain_db", off_doc["verification"]["audio"])
+        self.assertNotIn("audio_gain_measured", off_doc["verification"]["checks"])
+        self.assertNotIn("volume=", " ".join(off_doc["render"]["command"]))
 
 
 if __name__ == "__main__":

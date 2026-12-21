@@ -727,7 +727,7 @@ class KaraokeRenderTests(unittest.TestCase):
             self.assertIn("ass=captions.ass:fontsdir=fonts", command)
             command_txt = read_text(os.path.join(out_dir, "command.txt"))
             if want_highlight is not None:
-                self.assertIn("highlight karaoke #39FF14 (burned ASS word colours)",
+                self.assertIn("highlight karaoke #39FF14 (burned ASS word highlight)",
                               command_txt)
             else:
                 self.assertNotIn("highlight ", command_txt)

@@ -80,8 +80,12 @@ DEFAULT_STYLE = {
 LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8})*$")
 HEX_COLOR_RE = re.compile(r"^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$")
 RGB_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
-HIGHLIGHT_MODES = ("karaoke",)
-DEFAULT_HIGHLIGHT = {"mode": "karaoke", "color": "#39FF14"}
+HIGHLIGHT_MODES = ("karaoke", "marker")
+DEFAULT_HIGHLIGHT = {"mode": "marker", "color": "#39FF14"}
+# Marker mode paints a thick highlight behind spoken words; the padding scales
+# with the caption font so compact test styles and the 48 px production style
+# both look like a highlighter stroke rather than a hard glyph shadow.
+MARKER_PADDING_RATIO = 0.25
 
 EPS = 1e-9
 
@@ -168,10 +172,13 @@ def _normalize_color(value, fallback):
 def resolve_highlight(highlight):
     """Return None for plain captions, or a validated karaoke highlight object.
 
-    The optional recipe object is ``{"mode": "karaoke", "color": "#RRGGBB"}``.
-    Absent/None means plain captions.  Both fields are required when present;
-    the colour is normalised to uppercase and only the two contract fields are
-    kept so extra recipe noise cannot affect rendering or reports.
+    The optional recipe object is
+    ``{"mode": "karaoke"|"marker", "color": "#RRGGBB"}``.  ``karaoke`` changes
+    the interior fill of spoken words; ``marker`` keeps the lettering white and
+    paints a coloured highlighter background behind spoken words.  Absent/None
+    means plain captions.  Both fields are required when present; the colour is
+    normalised to uppercase and only the two contract fields are kept so extra
+    recipe noise cannot affect rendering or reports.
     """
     if highlight is None:
         return None
@@ -1158,17 +1165,8 @@ def _highlight_words(cue, start_ms, end_ms):
     return words
 
 
-def _karaoke_events(cue, start_ms, end_ms, start_cs, end_cs, style, highlight):
-    """Build progressive karaoke Dialogue rows for one cue.
-
-    Each word gets a state-change time at its spoken start (rounded to the ASS
-    centisecond grid, in text order and clipped to the cue).  One Dialogue
-    event is emitted per visual state: previously spoken words use the
-    highlight colour, unspoken words use the style's body colour.  Repeating
-    the same wrapped text in every state keeps the line breaks and position
-    identical; only inline ``\\1c`` fill colours change.  This avoids the
-    cumulative centisecond quirks of ``\\k`` tags while staying pure ASS.
-    """
+def _highlight_layout(cue, start_ms, end_ms, start_cs, end_cs, style):
+    """Shared word-state schedule for karaoke and marker highlights."""
     words = _highlight_words(cue, start_ms, end_ms)
     width = int(style["max_line_chars"])
     max_lines = int(style["max_lines"])
@@ -1196,6 +1194,23 @@ def _karaoke_events(cue, start_ms, end_ms, start_cs, end_cs, style, highlight):
             points.append(word_cs)
     points.append(end_cs)
 
+    return chunks, green_from, points
+
+
+def _karaoke_events(cue, start_ms, end_ms, start_cs, end_cs, style, highlight):
+    """Build progressive karaoke Dialogue rows for one cue.
+
+    Each word gets a state-change time at its spoken start (rounded to the ASS
+    centisecond grid, in text order and clipped to the cue).  One Dialogue
+    event is emitted per visual state: previously spoken words use the
+    highlight colour for their fill, unspoken words use the style's body
+    colour.  Repeating the same wrapped text in every state keeps the line
+    breaks and position identical; only inline ``\\1c`` fill colours change.
+    This is the original v3 ``karaoke`` mode and is kept unchanged so old
+    recipes still render the same.
+    """
+    chunks, green_from, points = _highlight_layout(
+        cue, start_ms, end_ms, start_cs, end_cs, style)
     base_tag = _ass_override_colour(style.get("primary_color"), "#FFFFFF")
     green_tag = _ass_override_colour(highlight["color"], DEFAULT_HIGHLIGHT["color"])
     events = []
@@ -1209,6 +1224,73 @@ def _karaoke_events(cue, start_ms, end_ms, start_cs, end_cs, style, highlight):
         events.append((at_cs, until_cs,
                        _highlight_event_text(chunks, green_words, base_tag, green_tag)))
     return events
+
+
+def _marker_background_text(lines, green_words, highlight):
+    """Build the ASS text for a transparent-fill, green-outline marker layer.
+
+    The background layer keeps the exact full cue text and line layout so each
+    word stays in its plain-caption position.  Unspoken words are fully
+    transparent; spoken words keep their fill transparent but get an opaque
+    thick outline in the highlight colour.  The white/purple text layer is
+    drawn above this, so only a coloured highlighter background appears behind
+    spoken words.
+    """
+    green_tag = _ass_override_colour(highlight["color"], DEFAULT_HIGHLIGHT["color"])
+    out_lines = []
+    # ASS state carries across \N line breaks, so do not reset the generator's
+    # colour state at the start of each line: an unspoken line after a spoken
+    # one must emit an explicit transparent \3a reset.
+    current_green = False
+    for line in lines:
+        pieces = []
+        for index, chunk in enumerate(line):
+            is_green = chunk["word"] in green_words
+            if is_green != current_green:
+                if is_green:
+                    pieces.append("{\\3a&H00&\\3c%s}" % green_tag)
+                else:
+                    pieces.append("{\\3a&HFF&}")
+                current_green = is_green
+            pieces.append(_ass_escape(chunk["text"]))
+            if index != len(line) - 1:
+                pieces.append(" ")
+        out_lines.append("".join(pieces))
+    return "\\N".join(out_lines)
+
+
+def _marker_events(cue, start_ms, end_ms, start_cs, end_cs, style, highlight):
+    """Build progressive highlighter-background events plus the plain text row.
+
+    Returns ``(background_events, text)``.  Background events are drawn on
+    layer 0; the caller draws the unchanged white/purple lettering on layer 1
+    for the full cue.  Every state repeats the same wrapped text, so word
+    positions and line breaks do not change when a marker appears.
+    """
+    chunks, green_from, points = _highlight_layout(
+        cue, start_ms, end_ms, start_cs, end_cs, style)
+    font_size = _num(style.get("font_size"))
+    if font_size is None or font_size <= 0:
+        font_size = 48.0
+    padding = max(2, int(round(font_size * MARKER_PADDING_RATIO)))
+    lead = "{\\1a&HFF&\\3a&HFF&\\4a&HFF&\\bord%d\\shad0}" % padding
+
+    background = []
+    for index in range(len(points) - 1):
+        at_cs = points[index]
+        until_cs = points[index + 1]
+        if until_cs <= at_cs:
+            continue
+        green_words = {word_index for word_index, word_cs in enumerate(green_from)
+                       if word_cs <= at_cs}
+        if not green_words:
+            continue  # leading cue padding with nothing spoken yet: no marker
+        background.append((at_cs, until_cs,
+                           lead + _marker_background_text(chunks, green_words, highlight)))
+    plain_text = "\\N".join(_ass_escape(line) for line in _wrap_text(
+        _clean_text(cue.get("text")), int(style["max_line_chars"]),
+        int(style["max_lines"])))
+    return background, plain_text
 
 
 def format_srt(cues, style=None):
@@ -1240,11 +1322,13 @@ def format_ass(cues, style=None, width=1080, height=1920, duration_s=None,
     Times use H:MM:SS.cc (centiseconds), wrapped lines are joined with the
     literal ``\\N`` hard-break token, and braces/backslashes in spoken text
     are escaped so they cannot become override tags.  When *duration_s* is
-    given, cues are clipped to ``[0, duration_s]``.  With *highlight* set to
-    ``{"mode": "karaoke", "color": "#RRGGBB"}`` the cues must carry ``words``
-    spans (from :func:`build_cue_tracks`); progressive colour state is emitted
-    as timed Dialogue events with ``\\1c`` overrides.  Without *highlight* the
-    output is byte-for-byte the plain ASS formatter.
+    given, cues are clipped to ``[0, duration_s]``.  With *highlight* the cues
+    must carry ``words`` spans (from :func:`build_cue_tracks`).  Mode
+    ``karaoke`` emits progressive fill-colour states with ``\\1c`` overrides
+    (the original v3 look); mode ``marker`` keeps the white/purple lettering
+    and emits a layer-0 green highlighter background behind spoken words while
+    the unchanged text is drawn on layer 1.  Without *highlight* the output is
+    byte-for-byte the plain ASS formatter.
     """
     rows, resolved, bound_ms = _prepare_cues(cues, style, duration_s)
     highlight = resolve_highlight(highlight)
@@ -1285,11 +1369,20 @@ def format_ass(cues, style=None, width=1080, height=1920, duration_s=None,
             lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
                              % (_ass_time_cs(start_cs), _ass_time_cs(end_cs), text))
             continue
-        events = _karaoke_events(row["cue"], start_ms, end_ms, start_cs, end_cs,
-                                 resolved, highlight)
-        for event_start, event_end, text in events:
-            lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
-                             % (_ass_time_cs(event_start), _ass_time_cs(event_end), text))
+        if highlight["mode"] == "marker":
+            background, plain_text = _marker_events(
+                row["cue"], start_ms, end_ms, start_cs, end_cs, resolved, highlight)
+            for event_start, event_end, text in background:
+                lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
+                                 % (_ass_time_cs(event_start), _ass_time_cs(event_end), text))
+            lines_out.append("Dialogue: 1,%s,%s,Default,,0,0,0,,%s"
+                             % (_ass_time_cs(start_cs), _ass_time_cs(end_cs), plain_text))
+        else:
+            events = _karaoke_events(row["cue"], start_ms, end_ms, start_cs, end_cs,
+                                     resolved, highlight)
+            for event_start, event_end, text in events:
+                lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
+                                 % (_ass_time_cs(event_start), _ass_time_cs(event_end), text))
     return "\n".join(lines_out) + "\n"
 
 
