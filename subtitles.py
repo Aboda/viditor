@@ -3,7 +3,10 @@
 
 This is the standalone caption builder shared by viditor/derive.py.  It maps
 the voice transcript's timeline to a target video timeline, writes SRT, VTT and
-optionally an ASS file, and never changes a word or a punctuation mark:
+optionally an ASS file, and never changes a word or a punctuation mark.  An
+optional progressive karaoke highlight changes only the ASS colours: each word
+turns the highlight colour at its spoken start and stays that colour for the
+rest of its cue:
 
   t_source = t_transcript + offset_s            (working-master timeline)
   t_out    = concatenated edit ranges over t_source (derivative timeline)
@@ -48,16 +51,16 @@ import sys
 
 TOOL = "viditor-subtitles/1"
 
-# Resolved default style (v2, owner feedback 2026-12-20) from
-# projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md. v1 recipes already in R2
-# keep their own resolved style object and remain valid.
+# Resolved default style (v3, owner feedback 2026-12-20) from
+# projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md. v1/v2 recipes already in R2
+# keep their own resolved style objects and remain valid.
 DEFAULT_STYLE = {
-    "name": "shorts_portrait_v2",
+    "name": "shorts_portrait_v3",
     "font": "Roboto Medium",
     "font_size": 48,
     "bold": False,
     "primary_color": "#FFFFFF",
-    "outline_color": "#FF2BD6",
+    "outline_color": "#D24DFF",
     "outline": 4,
     "shadow": 1,
     "margin_l": 70,
@@ -76,6 +79,9 @@ DEFAULT_STYLE = {
 # plain token in a file name, never a path fragment.
 LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,8}(?:[-_][A-Za-z0-9]{1,8})*$")
 HEX_COLOR_RE = re.compile(r"^#?([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$")
+RGB_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+HIGHLIGHT_MODES = ("karaoke",)
+DEFAULT_HIGHLIGHT = {"mode": "karaoke", "color": "#39FF14"}
 
 EPS = 1e-9
 
@@ -157,6 +163,28 @@ def _normalize_color(value, fallback):
                 digits = "".join(ch * 2 for ch in digits)
             return "#" + digits.upper()
     return fallback
+
+
+def resolve_highlight(highlight):
+    """Return None for plain captions, or a validated karaoke highlight object.
+
+    The optional recipe object is ``{"mode": "karaoke", "color": "#RRGGBB"}``.
+    Absent/None means plain captions.  Both fields are required when present;
+    the colour is normalised to uppercase and only the two contract fields are
+    kept so extra recipe noise cannot affect rendering or reports.
+    """
+    if highlight is None:
+        return None
+    if not isinstance(highlight, dict):
+        raise SubtitleError("highlight: expected an object or null")
+    mode = highlight.get("mode")
+    if mode not in HIGHLIGHT_MODES:
+        raise SubtitleError("highlight.mode: must be %s"
+                            % " or ".join(repr(item) for item in HIGHLIGHT_MODES))
+    color = highlight.get("color")
+    if not isinstance(color, str) or not RGB_COLOR_RE.match(color):
+        raise SubtitleError("highlight.color: must be #RRGGBB")
+    return {"mode": mode, "color": color.upper()}
 
 
 def _num_text(value):
@@ -690,7 +718,7 @@ def _balance_run(run, limits):
 
 
 def _group_tokens(tokens, limits):
-    """Group one segment's tokens into (text, start_s, end_s) cues.
+    """Group one segment's tokens into rich cue groups.
 
     Tokens are first split at pauses longer than max_word_gap_s; each pause-free
     run is then partitioned into the fewest valid cues, balanced by character
@@ -698,10 +726,14 @@ def _group_tokens(tokens, limits):
     cue when the limits allow).  Splits never cut a word: a single atomic word
     longer than the character/line/duration limit stays in its own cue and its
     end is capped at max_cue_duration_s.
+
+    Each group keeps the token objects in text order so their individual spans
+    survive grouping and can become karaoke word timings.  ``text`` is still
+    exactly ``" ".join(token["text"] ...)``.
     """
     if not tokens:
         return []
-    cues = []
+    groups_out = []
     for run in _gap_runs(tokens, limits["gap_s"]):
         for group in _balance_run(run, limits):
             start = min(item["start"] for item in group)
@@ -709,19 +741,39 @@ def _group_tokens(tokens, limits):
             text = " ".join(item["text"] for item in group)
             if end - start > limits["max_dur_s"] + EPS:
                 end = start + limits["max_dur_s"]
-            cues.append((text, start, end))
-    return cues
+            groups_out.append({"text": text, "start": start, "end": end,
+                               "tokens": group})
+    return groups_out
 
 
-def build_cues(transcript, offset_s=0.0, ranges=None, duration_s=None, style=None):
-    """Build caption cues on the target derivative timeline.
+def _clamp_word_spans(tokens, start_ms, end_ms):
+    """Clip every token span to the final cue bounds, in text order.
 
-    Returns a time-sorted list of ``{"start": float, "end": float, "text": str}``
-    with millisecond-rounded seconds.  Cues never overlap, always satisfy
-    ``0 <= start < end <= target_duration``, keep at most ``max_cue_chars``
-    characters, wrap to at most ``max_lines`` lines of ``max_line_chars``
-    (both unless one atomic word is longer) and last at most
-    ``max_cue_duration_s`` seconds (unless one atomic word is longer).
+    A word clipped before the cue start is already being spoken at the cue
+    start, so its clipped start equals that start.  A word clipped at the cue
+    end cannot turn green before the cue disappears.  The text and order are
+    never changed.
+    """
+    words = []
+    for token in tokens:
+        word_start = min(max(_ms_round(token["start"]), start_ms), end_ms)
+        word_end = min(max(_ms_round(token["end"]), word_start), end_ms)
+        words.append({"text": token["text"],
+                      "start": _ms_text(word_start),
+                      "end": _ms_text(word_end)})
+    return words
+
+
+def build_cue_tracks(transcript, offset_s=0.0, ranges=None, duration_s=None,
+                     style=None):
+    """Build cues plus their per-word spans on the derivative timeline.
+
+    Returns a time-sorted list of ``{"start", "end", "text", "words"}`` dicts.
+    Every cue has the same ms-rounded start/end/text and invariants as
+    :func:`build_cues`.  ``words`` keeps the original word order and exact
+    token text as ``{"text", "start", "end"}`` dicts, clipped to the final cue
+    bounds.  This is the input for progressive karaoke ASS events; plain cue
+    callers can keep using :func:`build_cues`.
     """
     plan = _plan(transcript, offset_s=offset_s, ranges=ranges,
                  duration_s=duration_s, style=style)
@@ -778,13 +830,17 @@ def build_cues(transcript, offset_s=0.0, ranges=None, duration_s=None, style=Non
             else:
                 groups.append((token["seg"], [token]))
         for _seg_index, seg_tokens in groups:
-            for text, start_s, end_s in _group_tokens(seg_tokens, limits):
+            for group in _group_tokens(seg_tokens, limits):
+                text = group["text"]
+                start_s = group["start"]
+                end_s = group["end"]
                 start_ms = max(_ms_round(start_s), window_start_ms, 0)
                 end_ms = min(_ms_round(end_s), window_end_ms, target_ms)
                 if end_ms <= start_ms:
                     continue
                 raw_cues.append({"start": start_ms, "end": end_ms, "text": text,
-                                 "window": window_index, "order": len(raw_cues)})
+                                 "window": window_index, "order": len(raw_cues),
+                                 "tokens": group["tokens"]})
 
     # Keep a small minimum display time where there is room before the next
     # cue (or the end of this window / target).
@@ -823,8 +879,34 @@ def build_cues(transcript, offset_s=0.0, ranges=None, duration_s=None, style=Non
         if cue["end"] > cue["start"]:
             fixed.append(cue)
 
-    return [{"start": _ms_text(cue["start"]), "end": _ms_text(cue["end"]),
-             "text": cue["text"]} for cue in fixed]
+    tracks = []
+    for cue in fixed:
+        tracks.append({
+            "start": _ms_text(cue["start"]),
+            "end": _ms_text(cue["end"]),
+            "text": cue["text"],
+            "words": _clamp_word_spans(cue["tokens"], cue["start"], cue["end"]),
+        })
+    return tracks
+
+
+def build_cues(transcript, offset_s=0.0, ranges=None, duration_s=None, style=None):
+    """Build caption cues on the target derivative timeline.
+
+    Returns a time-sorted list of ``{"start": float, "end": float, "text": str}``
+    with millisecond-rounded seconds.  Cues never overlap, always satisfy
+    ``0 <= start < end <= target_duration``, keep at most ``max_cue_chars``
+    characters, wrap to at most ``max_lines`` lines of ``max_line_chars``
+    (both unless one atomic word is longer) and last at most
+    ``max_cue_duration_s`` seconds (unless one atomic word is longer).
+
+    The return shape is intentionally unchanged for existing callers; use
+    :func:`build_cue_tracks` when per-word spans are needed.
+    """
+    return [{"start": cue["start"], "end": cue["end"], "text": cue["text"]}
+            for cue in build_cue_tracks(
+                transcript, offset_s=offset_s, ranges=ranges,
+                duration_s=duration_s, style=style)]
 
 
 # --------------------------------------------------------------------------
@@ -849,10 +931,11 @@ def _wrap_text(text, width, max_lines):
 def _prepare_cues(cues, style=None, duration_s=None):
     """Validate/sort/round cues and wrap their text for a formatter.
 
-    Returns ``(rows, resolved_style, bound_ms)`` where each row is
-    ``(start_ms, end_ms, input_index, lines)``.  ``bound_ms`` is None unless a
-    finite duration_s was given; rows are clipped to it.  Invalid cues are
-    skipped, negative starts are clamped to zero, zero-length cues dropped.
+    Returns ``(rows, resolved_style, bound_ms)`` where each row is a dict with
+    ``start_ms``, ``end_ms``, ``index``, ``lines`` and the original ``cue``
+    (needed by the karaoke formatter for word spans).  ``bound_ms`` is None
+    unless a finite duration_s was given; rows are clipped to it.  Invalid cues
+    are skipped, negative starts are clamped to zero, zero-length cues dropped.
     """
     resolved = resolve_style(style)
     bound_ms = None
@@ -890,8 +973,9 @@ def _prepare_cues(cues, style=None, duration_s=None):
         lines = _wrap_text(text, int(resolved["max_line_chars"]), int(resolved["max_lines"]))
         if not lines:
             continue
-        rows.append((start_ms, end_ms, index, lines))
-    rows.sort(key=lambda row: (row[0], row[1], row[2]))
+        rows.append({"start_ms": start_ms, "end_ms": end_ms, "index": index,
+                     "lines": lines, "cue": cue})
+    rows.sort(key=lambda row: (row["start_ms"], row["end_ms"], row["index"]))
     return rows, resolved, bound_ms
 
 
@@ -972,13 +1056,169 @@ def _ass_style_line(style):
     return "Style: " + ",".join(fields)
 
 
+def _ass_override_colour(value, fallback):
+    """'#RRGGBB' -> ASS inline override colour '&HBBGGRR&' (for \\1c)."""
+    text = _normalize_color(value, fallback)
+    red = int(text[1:3], 16)
+    green = int(text[3:5], 16)
+    blue = int(text[5:7], 16)
+    return "&H%02X%02X%02X&" % (blue, green, red)
+
+
+def _wrap_highlight_chunks(words, width, max_lines):
+    """Wrap words exactly like :func:`_wrap_text`, keeping token ownership.
+
+    Returns lines of ``{"text", "word"}`` chunks.  A token containing spaces
+    becomes several chunks that share the same word index, and the existing
+    hard-break fallback for an over-long word keeps every chunk on the same
+    word.  ``" ".join(chunk text)`` for each line must reproduce the plain
+    wrapped lines byte for byte.
+    """
+    lines = []
+    current = []
+    current_len = 0
+    for word_index, word in enumerate(words):
+        for part_text in str(word.get("text", "")).split():
+            if width <= 0:
+                current.append({"text": part_text, "word": word_index})
+                continue
+            if len(part_text) <= width:
+                if current and current_len + 1 + len(part_text) <= width:
+                    current.append({"text": part_text, "word": word_index})
+                    current_len += 1 + len(part_text)
+                else:
+                    if current:
+                        lines.append(current)
+                    current = [{"text": part_text, "word": word_index}]
+                    current_len = len(part_text)
+            else:
+                if current:
+                    lines.append(current)
+                    current = []
+                    current_len = 0
+                chunks = [part_text[at:at + width]
+                          for at in range(0, len(part_text), width)]
+                for chunk in chunks[:-1]:
+                    lines.append([{"text": chunk, "word": word_index}])
+                current = [{"text": chunks[-1], "word": word_index}]
+                current_len = len(chunks[-1])
+    if current:
+        lines.append(current)
+    if max_lines <= 0:
+        flat = [item for line in lines for item in line]
+        return [flat] if flat else []
+    if len(lines) > max_lines:
+        tail = [item for line in lines[max_lines - 1:] for item in line]
+        lines = lines[:max_lines - 1] + [tail]
+    return lines
+
+
+def _highlight_event_text(lines, green_words, base_tag, green_tag):
+    """Build one ASS Dialogue text with already-spoken words in the highlight colour."""
+    out_lines = []
+    for line in lines:
+        pieces = []
+        current = None
+        for index, chunk in enumerate(line):
+            tag = green_tag if chunk["word"] in green_words else base_tag
+            if tag != current:
+                pieces.append("{\\1c%s}" % tag)
+                current = tag
+            pieces.append(_ass_escape(chunk["text"]))
+            if index != len(line) - 1:
+                pieces.append(" ")
+        out_lines.append("".join(pieces))
+    return "\\N".join(out_lines)
+
+
+def _highlight_words(cue, start_ms, end_ms):
+    """Validate a rich cue's word list and clip its spans to the cue bounds."""
+    raw_words = cue.get("words")
+    if not isinstance(raw_words, list) or not raw_words:
+        raise SubtitleError(
+            "highlight: every cue needs a non-empty words list (use build_cue_tracks)")
+    words = []
+    texts = []
+    for index, word in enumerate(raw_words):
+        if not isinstance(word, dict):
+            raise SubtitleError("highlight: cue word %d must be an object" % index)
+        text = _clean_text(word.get("text"))
+        if not text:
+            raise SubtitleError("highlight: cue word %d has no text" % index)
+        start = _num(word.get("start"))
+        end = _num(word.get("end"))
+        if start is None or end is None:
+            raise SubtitleError("highlight: cue word %d needs finite start/end" % index)
+        word_start = min(max(_ms_round(start), start_ms), end_ms)
+        word_end = min(max(_ms_round(end), word_start), end_ms)
+        words.append({"text": text, "start_ms": word_start, "end_ms": word_end})
+        texts.append(text)
+    if " ".join(texts) != _clean_text(cue.get("text")):
+        raise SubtitleError("highlight: cue words do not match the cue text")
+    return words
+
+
+def _karaoke_events(cue, start_ms, end_ms, start_cs, end_cs, style, highlight):
+    """Build progressive karaoke Dialogue rows for one cue.
+
+    Each word gets a state-change time at its spoken start (rounded to the ASS
+    centisecond grid, in text order and clipped to the cue).  One Dialogue
+    event is emitted per visual state: previously spoken words use the
+    highlight colour, unspoken words use the style's body colour.  Repeating
+    the same wrapped text in every state keeps the line breaks and position
+    identical; only inline ``\\1c`` fill colours change.  This avoids the
+    cumulative centisecond quirks of ``\\k`` tags while staying pure ASS.
+    """
+    words = _highlight_words(cue, start_ms, end_ms)
+    width = int(style["max_line_chars"])
+    max_lines = int(style["max_lines"])
+    chunks = _wrap_highlight_chunks(words, width, max_lines)
+    plain_from_chunks = [" ".join(chunk["text"] for chunk in line) for line in chunks]
+    plain_lines = _wrap_text(_clean_text(cue.get("text")), width, max_lines)
+    if plain_from_chunks != plain_lines:
+        raise SubtitleError("highlight: internal word wrapping does not match plain captions")
+
+    # Make state changes monotonic on the centisecond grid; a malformed
+    # overlapping transcript never produces a backwards or negative duration.
+    green_from = []
+    running = start_cs
+    for word in words:
+        word_cs = (word["start_ms"] + 5) // 10
+        word_cs = min(max(word_cs, start_cs), end_cs)
+        if word_cs < running:
+            word_cs = running
+        green_from.append(word_cs)
+        running = word_cs
+
+    points = [start_cs]
+    for word_cs in green_from:
+        if start_cs < word_cs < end_cs and word_cs != points[-1]:
+            points.append(word_cs)
+    points.append(end_cs)
+
+    base_tag = _ass_override_colour(style.get("primary_color"), "#FFFFFF")
+    green_tag = _ass_override_colour(highlight["color"], DEFAULT_HIGHLIGHT["color"])
+    events = []
+    for index in range(len(points) - 1):
+        at_cs = points[index]
+        until_cs = points[index + 1]
+        if until_cs <= at_cs:
+            continue
+        green_words = {word_index for word_index, word_cs in enumerate(green_from)
+                       if word_cs <= at_cs}
+        events.append((at_cs, until_cs,
+                       _highlight_event_text(chunks, green_words, base_tag, green_tag)))
+    return events
+
+
 def format_srt(cues, style=None):
     """SRT text: sorted, HH:MM:SS,mmm, blank line between numbered cues."""
     rows, _resolved, _bound_ms = _prepare_cues(cues, style)
     blocks = []
-    for number, (start_ms, end_ms, _index, lines) in enumerate(rows, 1):
+    for number, row in enumerate(rows, 1):
         blocks.append("%d\n%s --> %s\n%s\n"
-                      % (number, _srt_time(start_ms), _srt_time(end_ms), "\n".join(lines)))
+                      % (number, _srt_time(row["start_ms"]), _srt_time(row["end_ms"]),
+                         "\n".join(row["lines"])))
     return "\n".join(blocks)
 
 
@@ -986,22 +1226,28 @@ def format_vtt(cues, style=None):
     """WebVTT text: WEBVTT header, HH:MM:SS.mmm, escaped text, sorted cues."""
     rows, _resolved, _bound_ms = _prepare_cues(cues, style)
     output = ["WEBVTT", ""]
-    for start_ms, end_ms, _index, lines in rows:
-        output.append("%s --> %s" % (_vtt_time(start_ms), _vtt_time(end_ms)))
-        output.extend(_vtt_escape(line) for line in lines)
+    for row in rows:
+        output.append("%s --> %s" % (_vtt_time(row["start_ms"]), _vtt_time(row["end_ms"])))
+        output.extend(_vtt_escape(line) for line in row["lines"])
         output.append("")
     return "\n".join(output)
 
 
-def format_ass(cues, style=None, width=1080, height=1920, duration_s=None):
+def format_ass(cues, style=None, width=1080, height=1920, duration_s=None,
+               highlight=None):
     """ASS (v4.00+) with PlayResX/Y and a Default style from *style*.
 
     Times use H:MM:SS.cc (centiseconds), wrapped lines are joined with the
     literal ``\\N`` hard-break token, and braces/backslashes in spoken text
     are escaped so they cannot become override tags.  When *duration_s* is
-    given, cues are clipped to ``[0, duration_s]``.
+    given, cues are clipped to ``[0, duration_s]``.  With *highlight* set to
+    ``{"mode": "karaoke", "color": "#RRGGBB"}`` the cues must carry ``words``
+    spans (from :func:`build_cue_tracks`); progressive colour state is emitted
+    as timed Dialogue events with ``\\1c`` overrides.  Without *highlight* the
+    output is byte-for-byte the plain ASS formatter.
     """
     rows, resolved, bound_ms = _prepare_cues(cues, style, duration_s)
+    highlight = resolve_highlight(highlight)
     play_x = _positive_dim(width, 1080)
     play_y = _positive_dim(height, 1920)
     bound_cs = bound_ms // 10 if bound_ms is not None else None
@@ -1023,7 +1269,9 @@ def format_ass(cues, style=None, width=1080, height=1920, duration_s=None):
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    for start_ms, end_ms, _index, wrapped in rows:
+    for row in rows:
+        start_ms = row["start_ms"]
+        end_ms = row["end_ms"]
         start_cs = (start_ms + 5) // 10
         end_cs = (end_ms + 5) // 10
         if bound_cs is not None:
@@ -1032,9 +1280,16 @@ def format_ass(cues, style=None, width=1080, height=1920, duration_s=None):
             end_cs = min(end_cs, bound_cs)
         if end_cs <= start_cs:
             continue
-        text = "\\N".join(_ass_escape(line) for line in wrapped)
-        lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
-                         % (_ass_time_cs(start_cs), _ass_time_cs(end_cs), text))
+        if highlight is None:
+            text = "\\N".join(_ass_escape(line) for line in row["lines"])
+            lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
+                             % (_ass_time_cs(start_cs), _ass_time_cs(end_cs), text))
+            continue
+        events = _karaoke_events(row["cue"], start_ms, end_ms, start_cs, end_cs,
+                                 resolved, highlight)
+        for event_start, event_end, text in events:
+            lines_out.append("Dialogue: 0,%s,%s,Default,,0,0,0,,%s"
+                             % (_ass_time_cs(event_start), _ass_time_cs(event_end), text))
     return "\n".join(lines_out) + "\n"
 
 
@@ -1093,20 +1348,48 @@ def _clip_cues_to_duration(cues, duration_s):
         text = cue.get("text")
         if not isinstance(text, str):
             text = "" if text is None else str(text)
-        clipped.append({"start": _ms_text(start_ms), "end": _ms_text(end_ms),
-                        "text": text})
+        clipped_cue = {"start": _ms_text(start_ms), "end": _ms_text(end_ms),
+                       "text": text}
+        # Preserve karaoke word spans (clipped to the same final cue bounds);
+        # SRT/VTT ignore them, but the ASS highlight must still see them after
+        # the writer's duration clipping.
+        raw_words = cue.get("words")
+        if isinstance(raw_words, list) and raw_words:
+            words = []
+            complete = True
+            for word in raw_words:
+                if not isinstance(word, dict):
+                    complete = False
+                    break
+                word_start = _num(word.get("start"))
+                word_end = _num(word.get("end"))
+                word_text = word.get("text")
+                if word_start is None or word_end is None or not isinstance(word_text, str):
+                    complete = False
+                    break
+                clipped_start = min(max(_ms_round(word_start), start_ms), end_ms)
+                clipped_end = min(max(_ms_round(word_end), clipped_start), end_ms)
+                words.append({"text": word_text, "start": _ms_text(clipped_start),
+                              "end": _ms_text(clipped_end)})
+            if complete:
+                clipped_cue["words"] = words
+        clipped.append(clipped_cue)
     return clipped
 
 
 def write_caption_files(cues, out_dir, language="es", style=None, want_ass=False,
-                        duration_s=None):
+                        duration_s=None, highlight=None):
     """Write captions.<language>.srt and .vtt (+ captions.ass with want_ass).
 
     Returns a dict of output paths: {"srt": ..., "vtt": ...} plus "ass" when
     requested.  Files are UTF-8, LF, no BOM.  When duration_s is provided all
-    emitted timings are clipped to that bound.
+    emitted timings are clipped to that bound.  *highlight* is passed to the
+    ASS formatter only: SRT/VTT stay plain text and cannot carry karaoke styling.
     """
     resolved = resolve_style(style)
+    highlight = resolve_highlight(highlight)
+    if highlight is not None and not want_ass:
+        raise SubtitleError("highlight: requires want_ass=True (it only applies to ASS)")
     _validate_language(language)
     out_dir_path = os.fspath(out_dir)
     if duration_s is not None:
@@ -1121,7 +1404,8 @@ def write_caption_files(cues, out_dir, language="es", style=None, want_ass=False
     files["vtt"] = vtt_path
     if want_ass:
         ass_path = os.path.join(out_dir_path, "captions.ass")
-        _write_text(ass_path, format_ass(cues, style=resolved, duration_s=duration_s))
+        _write_text(ass_path, format_ass(cues, style=resolved, duration_s=duration_s,
+                                         highlight=highlight))
         files["ass"] = ass_path
     return files
 
@@ -1189,6 +1473,31 @@ def _load_style_arg(value):
     return doc
 
 
+def _load_highlight_arg(value):
+    """Read a highlight object from a JSON file path or an inline JSON string."""
+    raw = str(value).strip()
+    if not raw:
+        raise SubtitleError("--highlight: empty value")
+    if raw.startswith("{"):
+        try:
+            doc = json.loads(raw)
+        except ValueError as exc:
+            raise SubtitleError("--highlight: inline JSON is invalid: %s" % exc)
+    else:
+        try:
+            with open(raw, "r", encoding="utf-8-sig") as handle:
+                text = handle.read()
+        except OSError as exc:
+            raise SubtitleError("cannot read highlight file %s: %s" % (raw, exc))
+        try:
+            doc = json.loads(text)
+        except ValueError as exc:
+            raise SubtitleError("highlight file %s is not valid JSON: %s" % (raw, exc))
+    if not isinstance(doc, dict):
+        raise SubtitleError("highlight: expected a JSON object")
+    return doc
+
+
 def _write_json(path, document):
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -1243,6 +1552,9 @@ def main(argv=None):
     parser.add_argument("--out-dir", default=".", help="directory for caption files (default: .)")
     parser.add_argument("--language", default="es", help="caption language token (default: es)")
     parser.add_argument("--ass", action="store_true", help="also write captions.ass")
+    parser.add_argument("--highlight", default=None,
+                        help="progressive karaoke highlight JSON file or inline object, "
+                             "e.g. '{\"mode\":\"karaoke\",\"color\":\"#39FF14\"}'; requires --ass")
     parser.add_argument("--report", default=None, help="write a JSON build report here")
     args = parser.parse_args(argv)
 
@@ -1250,13 +1562,21 @@ def main(argv=None):
         transcript = load_transcript(args.transcript)
         ranges = _parse_ranges_arg(args.ranges) if args.ranges is not None else None
         style = resolve_style(_load_style_arg(args.style) if args.style is not None else None)
-        cues = build_cues(transcript, offset_s=args.offset, ranges=ranges,
-                          duration_s=args.duration, style=style)
+        highlight = resolve_highlight(
+            _load_highlight_arg(args.highlight) if args.highlight is not None else None)
+        if highlight is not None and not args.ass:
+            raise SubtitleError("--highlight requires --ass")
+        if highlight is not None:
+            cues = build_cue_tracks(transcript, offset_s=args.offset, ranges=ranges,
+                                    duration_s=args.duration, style=style)
+        else:
+            cues = build_cues(transcript, offset_s=args.offset, ranges=ranges,
+                              duration_s=args.duration, style=style)
         target = timeline_duration(transcript, offset_s=args.offset, ranges=ranges,
                                    duration_s=args.duration, style=style)
         files = write_caption_files(cues, args.out_dir, language=args.language,
                                     style=style, want_ass=args.ass,
-                                    duration_s=args.duration)
+                                    duration_s=args.duration, highlight=highlight)
         summary = {
             "tool": TOOL,
             "language": args.language,
@@ -1266,6 +1586,8 @@ def main(argv=None):
             "last_cue_end_s": cues[-1]["end"] if cues else None,
             "files": files,
         }
+        if highlight is not None:
+            summary["highlight"] = highlight
         if args.report:
             checks = _cue_checks(cues, target)
             report = {
@@ -1279,6 +1601,7 @@ def main(argv=None):
                            if ranges is not None else None),
                 "target_duration_s": target,
                 "style": style,
+                "highlight": highlight,
                 "cue_count": len(cues),
                 "first_cue_s": summary["first_cue_s"],
                 "last_cue_end_s": summary["last_cue_end_s"],
@@ -1301,11 +1624,15 @@ def main(argv=None):
 
 __all__ = [
     "DEFAULT_STYLE",
+    "DEFAULT_HIGHLIGHT",
+    "HIGHLIGHT_MODES",
     "SubtitleError",
     "TOOL",
     "resolve_style",
+    "resolve_highlight",
     "load_transcript",
     "build_cues",
+    "build_cue_tracks",
     "timeline_duration",
     "format_srt",
     "format_vtt",

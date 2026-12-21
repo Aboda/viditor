@@ -17,6 +17,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,6 +103,36 @@ def ass_dialogues(text):
     return rows
 
 
+def ass_word_states(payload):
+    """Decode our karaoke override tags into [(word, 'RRGGBB'), ...] + plain text.
+
+    The formatter emits only ``{\\1c&HBBGGRR&}`` tags at word/chunk
+    boundaries.  For these tests the plain text is the payload without tags,
+    with ``\\N`` treated as whitespace.
+    """
+    tag = re.compile(r"\{\\1c&H([0-9A-F]{6})&\}")
+    states = []
+    current = ""
+    colour = None
+    pos = 0
+
+    def flush():
+        nonlocal current
+        for word in current.split():
+            states.append((word, colour))
+        current = ""
+
+    for match in tag.finditer(payload):
+        current += payload[pos:match.start()].replace("\\N", " ")
+        flush()
+        colour = match.group(1)
+        pos = match.end()
+    current += payload[pos:].replace("\\N", " ")
+    flush()
+    plain = tag.sub("", payload).replace("\\N", " ")
+    return states, plain
+
+
 def srt_ms(stamp):
     hours, minutes, rest = stamp.split(":")
     seconds, millis = rest.split(",")
@@ -154,12 +185,12 @@ class CaptionCase(unittest.TestCase):
 class StyleTests(unittest.TestCase):
     def test_default_style_matches_contract(self):
         self.assertEqual(st.DEFAULT_STYLE, {
-            "name": "shorts_portrait_v2",
+            "name": "shorts_portrait_v3",
             "font": "Roboto Medium",
             "font_size": 48,
             "bold": False,
             "primary_color": "#FFFFFF",
-            "outline_color": "#FF2BD6",
+            "outline_color": "#D24DFF",
             "outline": 4,
             "shadow": 1,
             "margin_l": 70,
@@ -181,7 +212,7 @@ class StyleTests(unittest.TestCase):
         self.assertTrue(resolved["bold"])
         self.assertEqual(resolved["font"], "Roboto Medium")
         self.assertEqual(resolved["max_cue_duration_s"], 5.0)
-        self.assertEqual(resolved["name"], "shorts_portrait_v2")
+        self.assertEqual(resolved["name"], "shorts_portrait_v3")
         self.assertTrue(set(st.DEFAULT_STYLE) <= set(resolved))
         self.assertEqual(override, {"max_cue_chars": 30, "bold": True})
         self.assertEqual(st.DEFAULT_STYLE["max_cue_chars"], 62)
@@ -206,11 +237,28 @@ class StyleTests(unittest.TestCase):
             self.assertEqual(resolved[key], st.DEFAULT_STYLE[key], key)
 
     def test_preset_name_unknown_preset_and_bad_type(self):
-        self.assertEqual(st.resolve_style("shorts_portrait_v2"), st.DEFAULT_STYLE)
+        self.assertEqual(st.resolve_style("shorts_portrait_v3"), st.DEFAULT_STYLE)
         with self.assertRaises(st.SubtitleError):
             st.resolve_style("no_such_style")
         with self.assertRaises(st.SubtitleError):
             st.resolve_style(42)
+
+    def test_explicit_v2_style_remains_valid_and_unchanged(self):
+        v2 = {
+            "name": "shorts_portrait_v2", "font": "Roboto Medium",
+            "font_size": 48, "bold": False, "primary_color": "#FFFFFF",
+            "outline_color": "#FF2BD6", "outline": 4, "shadow": 1,
+            "margin_l": 70, "margin_r": 70, "margin_v": 560, "alignment": 2,
+            "max_line_chars": 32, "max_lines": 2, "max_cue_chars": 62,
+            "max_cue_duration_s": 5.0, "min_cue_duration_s": 0.8,
+            "max_word_gap_s": 1.5,
+        }
+        resolved = st.resolve_style(dict(v2))
+        self.assertEqual(resolved, v2)
+        ass = st.format_ass([], style=v2)
+        self.assertIn(
+            "Style: Default,Roboto Medium,48,&H00FFFFFF,&H00FFFFFF,"
+            "&H00D62BFF,&H80D62BFF,", ass)
 
     def test_colors_and_font_are_normalised(self):
         resolved = st.resolve_style({"primary_color": "#abcdef", "outline_color": "0f0",
@@ -1092,8 +1140,8 @@ class AssTests(CaptionCase):
             "Fontsize": "48",
             "PrimaryColour": "&H00FFFFFF",
             "SecondaryColour": "&H00FFFFFF",
-            "OutlineColour": "&H00D62BFF",
-            "BackColour": "&H80D62BFF",
+            "OutlineColour": "&H00FF4DD2",
+            "BackColour": "&H80FF4DD2",
             "Bold": "0",
             "Italic": "0",
             "Underline": "0",
@@ -1231,6 +1279,268 @@ class AssTests(CaptionCase):
         lines = rows[0][9].split("\\N")
         self.assertEqual(len(lines), 2)
         self.assertEqual(" ".join(lines).split(), cue["text"].split())
+
+
+# --------------------------------------------------------------------------
+# cue word tracks and progressive karaoke
+
+
+class CueTrackTests(CaptionCase):
+    def _words(self, cue):
+        return [(word["text"], word["start"], word["end"]) for word in cue["words"]]
+
+    def test_tracks_add_word_spans_without_changing_cues(self):
+        items = [("uno", 0.0, 0.2), ("dos", 0.2, 0.4), ("tres", 0.4, 0.6),
+                 ("cuatro", 0.6, 0.9), ("cinco", 0.9, 1.2), ("seis", 1.2, 1.5)]
+        transcript = make_transcript(seg(0.0, 1.5, " ".join(w for w, _, _ in items), items))
+        style = {"max_cue_chars": 14, "max_line_chars": 32, "max_lines": 2}
+        tracks = st.build_cue_tracks(transcript, duration_s=3.0, style=style)
+        cues = st.build_cues(transcript, duration_s=3.0, style=style)
+        self.assertGreater(len(tracks), 1)
+        self.assertEqual([{k: cue[k] for k in ("start", "end", "text")} for cue in tracks],
+                         cues)
+        self.assertWellFormed(cues, 3.0, max_chars=14)
+        flat = []
+        for cue in tracks:
+            self.assertEqual(set(cue), {"start", "end", "text", "words"})
+            self.assertEqual(" ".join(word["text"] for word in cue["words"]), cue["text"])
+            for word in cue["words"]:
+                self.assertEqual(set(word), {"text", "start", "end"})
+                self.assertGreaterEqual(word["start"], cue["start"])
+                self.assertLessEqual(word["end"], cue["end"])
+                self.assertGreaterEqual(word["end"], word["start"])
+                flat.append((word["text"], word["start"], word["end"]))
+        self.assertEqual(flat, items)
+
+    def test_range_remap_clips_word_spans_and_drops_unshown_words(self):
+        transcript = make_transcript(seg(8.0, 12.0, "antes cortada despues final", [
+            ("antes", 8.0, 9.5), ("cortada", 9.5, 10.5),
+            ("despues", 10.5, 11.0), ("final", 11.5, 12.0)]))
+        tracks = st.build_cue_tracks(
+            transcript, ranges=[{"in_s": 10.0, "out_s": 11.6}], duration_s=11.6)
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual(tracks[0]["text"], "cortada despues final")
+        self.assertEqual(self._words(tracks[0]), [
+            ("cortada", 0.0, 0.5), ("despues", 0.5, 1.0), ("final", 1.5, 1.6)])
+
+    def test_overlap_trimming_clips_the_earlier_cue_words(self):
+        transcript = make_transcript(seg(0.0, 2.0, "a b", [
+            ("a", 0.0, 1.0), ("b", 0.9, 1.9)]))
+        style = {"max_cue_chars": 1}
+        tracks = st.build_cue_tracks(transcript, duration_s=3.0, style=style)
+        self.assertEqual([cue["text"] for cue in tracks], ["a", "b"])
+        self.assertEqual(self._words(tracks[0]), [("a", 0.0, 0.9)])
+        self.assertEqual(self._words(tracks[1]), [("b", 0.9, 1.9)])
+
+    def test_min_duration_extension_leaves_word_spans_and_zero_duration_short(self):
+        transcript = make_transcript(seg(0.0, 1.3, "hola mundo", [
+            ("hola", 0.5, 0.6), ("mundo", 1.0, 1.2)]),
+            seg(2.0, 2.0, "cero", [("cero", 2.0, 2.0)]))
+        tracks = st.build_cue_tracks(transcript, duration_s=5.0)
+        first = tracks[0]
+        self.assertEqual((first["start"], first["end"]), (0.5, 1.3))
+        self.assertEqual(self._words(first), [("hola", 0.5, 0.6), ("mundo", 1.0, 1.2)])
+        self.assertIn("cero", [cue["text"] for cue in tracks])
+        for cue in tracks:
+            for word in cue["words"]:
+                self.assertGreaterEqual(word["end"], word["start"])
+                self.assertGreaterEqual(word["start"], cue["start"])
+                self.assertLessEqual(word["end"], cue["end"])
+
+    def test_messy_overlapping_and_zero_length_words_still_build_tracks(self):
+        transcript = make_transcript(
+            seg(0.0, 5.0, "uno dos tres", [
+                ("uno", 0.0, 3.0), ("dos", 2.0, 4.0), ("tres", 3.5, 5.5)]),
+            seg(2.0, 3.0, "cuatro", [("cuatro", 2.0, 3.0)]),
+            seg(5.0, 5.0, "cero", [("cero", 5.0, 5.0)]),
+            seg(20.0, 21.0, "tarde", [("tarde", 20.0, 21.0)]),
+        )
+        tracks = st.build_cue_tracks(transcript, duration_s=10.0)
+        self.assertTrue(tracks)
+        self.assertNotIn("tarde", " ".join(cue["text"] for cue in tracks).split())
+        for cue in tracks:
+            self.assertEqual(" ".join(word["text"] for word in cue["words"]), cue["text"])
+            for word in cue["words"]:
+                self.assertGreaterEqual(word["start"], cue["start"])
+                self.assertLessEqual(word["end"], cue["end"])
+                self.assertGreaterEqual(word["end"], word["start"])
+
+
+class KaraokeFormatTests(unittest.TestCase):
+    HIGHLIGHT = {"mode": "karaoke", "color": "#39FF14"}
+    GREEN = "14FF39"
+    WHITE = "FFFFFF"
+
+    def states(self, row):
+        return ass_word_states(row[9])
+
+    def test_resolve_highlight_contract(self):
+        self.assertIsNone(st.resolve_highlight(None))
+        self.assertEqual(st.resolve_highlight(
+            {"mode": "karaoke", "color": "#39ff14", "ignored": True}),
+            {"mode": "karaoke", "color": "#39FF14"})
+        for bad in (42, "karaoke", [], {},
+                    {"mode": "bounce", "color": "#39FF14"},
+                    {"mode": "karaoke"},
+                    {"color": "#39FF14"},
+                    {"mode": "karaoke", "color": "green"},
+                    {"mode": "karaoke", "color": "#39FF1"},
+                    {"mode": "karaoke", "color": "39FF14"}):
+            with self.assertRaises(st.SubtitleError, msg=repr(bad)):
+                st.resolve_highlight(bad)
+
+    def test_progressive_speech_and_leading_padding_states(self):
+        cue = {"start": 0.0, "end": 2.0, "text": "hola mundo verde", "words": [
+            {"text": "hola", "start": 0.5, "end": 1.0},
+            {"text": "mundo", "start": 1.0, "end": 1.5},
+            {"text": "verde", "start": 1.5, "end": 1.8},
+        ]}
+        rows = ass_dialogues(st.format_ass([cue], highlight=self.HIGHLIGHT))
+        self.assertEqual([(row[1], row[2]) for row in rows], [
+            ("0:00:00.00", "0:00:00.50"),
+            ("0:00:00.50", "0:00:01.00"),
+            ("0:00:01.00", "0:00:01.50"),
+            ("0:00:01.50", "0:00:02.00"),
+        ])
+        expected = [
+            [("hola", self.WHITE), ("mundo", self.WHITE), ("verde", self.WHITE)],
+            [("hola", self.GREEN), ("mundo", self.WHITE), ("verde", self.WHITE)],
+            [("hola", self.GREEN), ("mundo", self.GREEN), ("verde", self.WHITE)],
+            [("hola", self.GREEN), ("mundo", self.GREEN), ("verde", self.GREEN)],
+        ]
+        for row, want in zip(rows, expected):
+            states, plain = self.states(row)
+            self.assertEqual(states, want)
+            self.assertEqual(plain.split(), cue["text"].split())
+        # Spoken words staying green after the next word starts, and the trailing
+        # cue padding after the last word still showing all words green.
+        self.assertEqual(self.states(rows[2])[0][:2],
+                         [("hola", self.GREEN), ("mundo", self.GREEN)])
+        self.assertEqual(self.states(rows[3])[0],
+                         [("hola", self.GREEN), ("mundo", self.GREEN),
+                          ("verde", self.GREEN)])
+
+    def test_boundaries_around_b04_like_word_starts(self):
+        # Synthetic equivalent of the B04 words `dejarlo` ~=15.84 and `pasar`
+        # ~=16.26 (the real sample is checked at frame level separately).
+        transcript = make_transcript(seg(15.0, 17.0, "dejarlo pasar", [
+            ("dejarlo", 15.84, 16.45), ("pasar", 16.26, 16.90)]))
+        tracks = st.build_cue_tracks(transcript, duration_s=17.0)
+        rows = ass_dialogues(st.format_ass(tracks, highlight=self.HIGHLIGHT))
+        self.assertEqual([(row[1], row[2]) for row in rows], [
+            ("0:00:15.84", "0:00:16.26"), ("0:00:16.26", "0:00:16.90")])
+        first, _plain = self.states(rows[0])
+        second, _plain = self.states(rows[1])
+        self.assertEqual(first, [("dejarlo", self.GREEN), ("pasar", self.WHITE)])
+        # `dejarlo` stays green once `pasar` starts.
+        self.assertEqual(second, [("dejarlo", self.GREEN), ("pasar", self.GREEN)])
+        self.assertLessEqual(ass_cs(rows[0][2]), 1626)
+        self.assertEqual(ass_cs(rows[1][1]), 1626)
+
+    def test_zero_and_overlapping_words_never_emit_backwards_or_empty_events(self):
+        transcript = make_transcript(
+            seg(0.0, 2.0, "a b c", [("a", 0.0, 1.0), ("b", 0.9, 1.9),
+                                    ("c", 1.5, 1.5)]),
+            seg(2.0, 2.0, "d", [("d", 2.0, 2.0)]))
+        tracks = st.build_cue_tracks(transcript, duration_s=3.0,
+                                     style={"max_cue_chars": 3})
+        rows = ass_dialogues(st.format_ass(tracks, highlight=self.HIGHLIGHT))
+        self.assertTrue(rows)
+        previous_end = None
+        for row in rows:
+            self.assertLess(ass_cs(row[1]), ass_cs(row[2]))
+            if previous_end is not None:
+                self.assertGreaterEqual(ass_cs(row[1]), previous_end)
+            previous_end = ass_cs(row[2])
+            states, _plain = self.states(row)
+            self.assertTrue(all(colour in (self.GREEN, self.WHITE)
+                                for _word, colour in states))
+        words = [word for cue in tracks for word in cue["words"]]
+        self.assertEqual(" ".join(word["text"] for word in words), "a b c d")
+
+    def test_karaoke_keeps_exact_text_wrap_and_plain_sidecars(self):
+        words = ["uno", "dos", "tres", "cuatro", "seis"]
+        items = [(word, index * 0.2, (index + 1) * 0.2) for index, word in enumerate(words)]
+        transcript = make_transcript(seg(0.0, 1.0, " ".join(words), items))
+        style = {"max_line_chars": 12, "max_lines": 2, "max_cue_chars": 62,
+                 "min_cue_duration_s": 0.1}
+        tracks = st.build_cue_tracks(transcript, duration_s=1.0, style=style)
+        plain_ass = st.format_ass(tracks, style=style)
+        hi_ass = st.format_ass(tracks, style=style, highlight=self.HIGHLIGHT)
+        plain_rows = ass_dialogues(plain_ass)
+        hi_rows = ass_dialogues(hi_ass)
+        self.assertEqual(len(plain_rows), 1)
+        self.assertEqual(len(plain_rows[0][9].split("\\N")), 2)
+        self.assertGreater(len(hi_rows), len(plain_rows))
+        plain_lines = plain_rows[0][9].split("\\N")
+        seen = []
+        for row in hi_rows:
+            stripped = re.sub(r"\{\\1c&H[0-9A-F]{6}&\}", "", row[9])
+            self.assertEqual(stripped.split("\\N"), plain_lines)
+            states, plain_text = self.states(row)
+            self.assertEqual(plain_text.split(), words)
+            self.assertEqual([word for word, _colour in states], words)
+            seen.append(row[9])
+        self.assertTrue(seen)
+        self.assertEqual([colour for _word, colour in self.states(hi_rows[-1])[0]],
+                         [self.GREEN] * len(words))
+
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        plain_dir = os.path.join(handle.name, "plain")
+        hi_dir = os.path.join(handle.name, "hi")
+        plain_files = st.write_caption_files(tracks, plain_dir, style=style,
+                                             want_ass=True, duration_s=1.0)
+        hi_files = st.write_caption_files(tracks, hi_dir, style=style, want_ass=True,
+                                          duration_s=1.0, highlight=self.HIGHLIGHT)
+        self.assertEqual(read_bytes(plain_files["srt"]), read_bytes(hi_files["srt"]))
+        self.assertEqual(read_bytes(plain_files["vtt"]), read_bytes(hi_files["vtt"]))
+        self.assertNotEqual(read_bytes(plain_files["ass"]), read_bytes(hi_files["ass"]))
+        self.assertIn("{\\1c&H14FF39&}", read_text(hi_files["ass"]))
+
+    def test_karaoke_validation_and_duration_clip(self):
+        plain_cue = {"start": 0.0, "end": 1.0, "text": "hola"}
+        with self.assertRaises(st.SubtitleError):
+            st.format_ass([plain_cue], highlight=self.HIGHLIGHT)
+        bad_words = {"start": 0.0, "end": 1.0, "text": "hola mundo",
+                     "words": [{"text": "hola", "start": 0.0, "end": 0.5}]}
+        with self.assertRaises(st.SubtitleError):
+            st.format_ass([bad_words], highlight=self.HIGHLIGHT)
+        with self.assertRaises(st.SubtitleError):
+            st.format_ass([dict(bad_words, words=[
+                {"text": "hola", "start": 0.0, "end": 0.5},
+                {"text": "mundo", "start": "bad", "end": 1.0}])],
+                highlight=self.HIGHLIGHT)
+        cue = {"start": 0.0, "end": 3.0, "text": "hola mundo", "words": [
+            {"text": "hola", "start": 0.2, "end": 0.8},
+            {"text": "mundo", "start": 2.2, "end": 2.8},
+        ]}
+        handle = tempfile.TemporaryDirectory()
+        self.addCleanup(handle.cleanup)
+        with self.assertRaises(st.SubtitleError):
+            st.write_caption_files([cue], handle.name, want_ass=False,
+                                   highlight=self.HIGHLIGHT)
+        files = st.write_caption_files([cue], handle.name, want_ass=True,
+                                       duration_s=2.0, highlight=self.HIGHLIGHT)
+        rows = ass_dialogues(read_text(files["ass"]))
+        self.assertEqual([(row[1], row[2]) for row in rows],
+                         [("0:00:00.00", "0:00:00.20"),
+                          ("0:00:00.20", "0:00:02.00")])
+        self.assertEqual(self.states(rows[0])[0],
+                         [("hola", self.WHITE), ("mundo", self.WHITE)])
+        self.assertEqual(self.states(rows[1])[0],
+                         [("hola", self.GREEN), ("mundo", self.WHITE)])
+        self.assertIn("00:00:00,000 --> 00:00:02,000", read_text(files["srt"]))
+
+    def test_plain_ass_is_unaffected_by_word_tracks(self):
+        transcript = make_transcript(seg(0.0, 1.0, "hola mundo", [
+            ("hola", 0.0, 0.5), ("mundo", 0.5, 1.0)]))
+        tracks = st.build_cue_tracks(transcript, duration_s=1.0)
+        cues = st.build_cues(transcript, duration_s=1.0)
+        self.assertEqual(st.format_ass(tracks), st.format_ass(cues))
+        self.assertNotIn("\\1c", st.format_ass(tracks))
+        self.assertEqual(st.format_srt(tracks), st.format_srt(cues))
+        self.assertEqual(st.format_vtt(tracks), st.format_vtt(cues))
 
 
 # --------------------------------------------------------------------------
@@ -1514,6 +1824,44 @@ class CliTests(unittest.TestCase):
                 self.assertIn("error:", result.stderr)
                 self.assertEqual(result.stdout.strip(), "")
         self.assertFalse(os.path.exists(out))
+
+    def test_cli_karaoke_highlight_ass_report_and_refusals(self):
+        out = os.path.join(self.tmp, "hi-out")
+        report = os.path.join(self.tmp, "hi-report.json")
+        highlight = json.dumps({"mode": "karaoke", "color": "#39FF14"})
+        result = self.run_cli(
+            "--transcript", self.transcript_path, "--duration", "6.0",
+            "--out-dir", out, "--ass", "--highlight", highlight,
+            "--report", report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout.strip())
+        self.assertEqual(summary["highlight"],
+                         {"mode": "karaoke", "color": "#39FF14"})
+        self.assertEqual(set(summary["files"]), {"srt", "vtt", "ass"})
+        ass = read_text(summary["files"]["ass"])
+        self.assertIn("{\\1c&H14FF39&}", ass)
+        with open(report, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        self.assertEqual(doc["highlight"], {"mode": "karaoke", "color": "#39FF14"})
+        self.assertEqual(doc["style"]["name"], "shorts_portrait_v3")
+        self.assertEqual(doc["style"]["outline_color"], "#D24DFF")
+        self.assertTrue(doc["checks"]["all_ok"])
+        self.assertTrue(all("words" in cue for cue in doc["cues"]))
+        self.assertEqual([word["text"] for cue in doc["cues"] for word in cue["words"]],
+                         ["hola", "mundo"])
+
+        bad_out = os.path.join(self.tmp, "hi-bad-out")
+        no_ass = self.run_cli(
+            "--transcript", self.transcript_path, "--out-dir", bad_out,
+            "--highlight", highlight)
+        self.assertEqual(no_ass.returncode, 2)
+        self.assertIn("requires --ass", no_ass.stderr)
+        bad = self.run_cli(
+            "--transcript", self.transcript_path, "--out-dir", bad_out, "--ass",
+            "--highlight", '{"mode":"bounce","color":"#39FF14"}')
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("highlight.mode", bad.stderr)
+        self.assertFalse(os.path.exists(bad_out))
 
     def test_cli_range_report_fields(self):
         out = os.path.join(self.tmp, "rout")

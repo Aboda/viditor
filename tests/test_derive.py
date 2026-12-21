@@ -390,6 +390,21 @@ MASTER_CAPTIONS = {
     "derivative_id": "d-74cc690f35109bbf",
 }
 
+
+def v3_karaoke_recipe(base=None):
+    """The v3 + progressive karaoke variant of a real v2 recipe (new id)."""
+    recipe = json.loads(json.dumps(SAMPLE_B04 if base is None else base))
+    recipe["captions"]["style"]["name"] = "shorts_portrait_v3"
+    recipe["captions"]["style"]["outline_color"] = "#D24DFF"
+    recipe["captions"]["highlight"] = {"mode": "karaoke", "color": "#39FF14"}
+    recipe["title"] = "B04 — El espectáculo es el esposo (style v3)"
+    recipe["notes"] = "v3 karaoke test vector: purple contour plus progressive green highlight."
+    recipe["derivative_id"] = "d-65879d98265a29af"
+    return recipe
+
+
+SAMPLE_B04_V3 = v3_karaoke_recipe()
+
 PLAIN_SOURCE_SHA = "a" * 64
 PLAIN_TRANSCRIPT_SHA = "d" * 64
 PLAIN_MEDIA_ID = "c" * 64
@@ -457,6 +472,50 @@ class DerivativeIdTests(unittest.TestCase):
         self.assertFalse(master["render_video"])
         self.assertTrue(master["sidecar"])
         self.assertFalse(master["burn"])
+
+    def test_v3_karaoke_vector_and_optional_highlight_determinant(self):
+        recipe = json.loads(json.dumps(SAMPLE_B04_V3))
+        self.assertEqual(derive.compute_derivative_id(recipe), "d-65879d98265a29af")
+        ctx = derive.validate_recipe(json.loads(json.dumps(recipe)))
+        self.assertEqual(ctx["highlight"], {"mode": "karaoke", "color": "#39FF14"})
+        self.assertEqual(ctx["style"]["name"], "shorts_portrait_v3")
+        self.assertEqual(ctx["style"]["outline_color"], "#D24DFF")
+        canonical = derive.canonical_json(derive.derivative_determinant(recipe))
+        self.assertIn('"captions":{"highlight":{"color":"#39FF14","mode":"karaoke"},"language":"es"',
+                      canonical)
+        self.assertIn('"outline_color":"#D24DFF"', canonical)
+
+        # Absent and null highlight are both plain captions and must keep the
+        # exact old canonical JSON/id (v1/v2 backward compatibility).
+        for old in (SAMPLE_B04, MASTER_CAPTIONS):
+            plain = json.loads(json.dumps(old))
+            with_null = json.loads(json.dumps(old))
+            with_null["captions"]["highlight"] = None
+            self.assertEqual(derive.compute_derivative_id(plain),
+                             derive.compute_derivative_id(with_null))
+            self.assertEqual(derive.canonical_json(derive.derivative_determinant(plain)),
+                             derive.canonical_json(derive.derivative_determinant(with_null)))
+            self.assertEqual(derive.validate_recipe(plain)["highlight"], None)
+            self.assertEqual(derive.validate_recipe(with_null)["highlight"], None)
+        self.assertEqual(derive.compute_derivative_id(SAMPLE_B04), "d-f9951f6487233000")
+        self.assertEqual(derive.compute_derivative_id(MASTER_CAPTIONS), "d-74cc690f35109bbf")
+
+        # A present highlight changes the id; only the two contract fields enter
+        # the determinant (extra keys are ignored/projected away).
+        bare = json.loads(json.dumps(SAMPLE_B04))
+        bare["captions"]["style"] = dict(SAMPLE_B04_V3["captions"]["style"])
+        bare_no_highlight = json.loads(json.dumps(bare))
+        bare_no_highlight["derivative_id"] = derive.compute_derivative_id(bare_no_highlight)
+        self.assertNotEqual(derive.compute_derivative_id(bare_no_highlight),
+                            "d-65879d98265a29af")
+        extra = json.loads(json.dumps(recipe))
+        extra["captions"]["highlight"]["ignored"] = True
+        self.assertEqual(derive.compute_derivative_id(extra), "d-65879d98265a29af")
+        self.assertEqual(derive.canonical_json(derive.derivative_determinant(extra)),
+                         canonical)
+        recolor = json.loads(json.dumps(recipe))
+        recolor["captions"]["highlight"]["color"] = "#00FF00"
+        self.assertNotEqual(derive.compute_derivative_id(recolor), "d-65879d98265a29af")
 
     def test_determinant_is_exactly_the_documented_subset(self):
         det = derive.derivative_determinant(SAMPLE_B04)
@@ -535,6 +594,19 @@ class DerivativeIdTests(unittest.TestCase):
         recipe["edit"]["ranges"] = list(reversed(recipe["edit"]["ranges"]))
         self.assertNotEqual(derive.compute_derivative_id(recipe), first)
 
+    def test_highlight_null_key_is_removed_from_the_determinant_only(self):
+        recipe = json.loads(json.dumps(SAMPLE_B04_V3))
+        recipe["captions"].pop("highlight")
+        recipe["derivative_id"] = derive.compute_derivative_id(recipe)
+        det = derive.derivative_determinant(recipe)
+        self.assertNotIn("highlight", det["captions"])
+        with_null = json.loads(json.dumps(recipe))
+        with_null["captions"]["highlight"] = None
+        self.assertEqual(derive.compute_derivative_id(recipe),
+                         derive.compute_derivative_id(with_null))
+        self.assertNotIn("highlight", recipe["captions"])
+
+
 
 # --------------------------------------------------------------------------
 # recipe validation (no media, no ffmpeg)
@@ -547,6 +619,9 @@ class RecipeValidationTests(unittest.TestCase):
         self.assertTrue(ctx["sidecar"])
         self.assertTrue(ctx["burn"])
         self.assertAlmostEqual(ctx["target_duration_s"], 3.5, places=6)
+        self.assertIsNone(ctx["highlight"])
+        self.assertEqual(ctx["style"]["name"], "shorts_portrait_v3")
+        self.assertEqual(ctx["style"]["outline_color"], "#D24DFF")
 
     def assertRefused(self, needle, mutate, seal=True):
         recipe = plain_recipe()
@@ -643,6 +718,55 @@ class RecipeValidationTests(unittest.TestCase):
         self.assertRefused("max_cue_duration_s",
                            lambda r: r["captions"]["style"].__setitem__("max_cue_duration_s", 0))
 
+    def test_highlight_validation_and_sidecar_rule(self):
+        recipe = plain_recipe()
+        recipe["captions"]["highlight"] = {"mode": "karaoke", "color": "#39ff14"}
+        reseal(recipe)
+        ctx = derive.validate_recipe(recipe)
+        self.assertEqual(ctx["highlight"], {"mode": "karaoke", "color": "#39ff14"})
+        # Extra keys are tolerated and projected away, matching Go/coreback.
+        extra = json.loads(json.dumps(recipe))
+        extra["captions"]["highlight"]["lead_ms"] = 60
+        reseal(extra)
+        self.assertEqual(derive.validate_recipe(extra)["highlight"], ctx["highlight"])
+        self.assertEqual(derive.compute_derivative_id(extra),
+                         derive.compute_derivative_id(recipe))
+
+        self.assertRefused("captions.highlight: must be an object",
+                           lambda r: r["captions"].__setitem__("highlight", "karaoke"))
+        self.assertRefused("captions.highlight.mode",
+                           lambda r: r["captions"].__setitem__(
+                               "highlight", {"mode": "bounce", "color": "#39FF14"}))
+        self.assertRefused("captions.highlight.mode",
+                           lambda r: r["captions"].__setitem__(
+                               "highlight", {"color": "#39FF14"}))
+        self.assertRefused("captions.highlight.color",
+                           lambda r: r["captions"].__setitem__(
+                               "highlight", {"mode": "karaoke"}))
+        self.assertRefused("captions.highlight.color",
+                           lambda r: r["captions"].__setitem__(
+                               "highlight", {"mode": "karaoke", "color": "green"}))
+        self.assertRefused("captions.highlight.color",
+                           lambda r: r["captions"].__setitem__(
+                               "highlight", {"mode": "karaoke", "color": "#39FF1"}))
+        self.assertRefused(
+            "captions.highlight: only valid with captions.mode burn",
+            lambda r: (r.__setitem__("render_video", False),
+                       r.__setitem__("encode", None),
+                       r["captions"].__setitem__("mode", "sidecar"),
+                       r["captions"].__setitem__(
+                           "highlight", {"mode": "karaoke", "color": "#39FF14"})))
+        # null is explicitly plain captions and is allowed even on a sidecar.
+        side = plain_recipe()
+        side["render_video"] = False
+        side["encode"] = None
+        side["captions"]["mode"] = "sidecar"
+        side["captions"]["highlight"] = None
+        reseal(side)
+        side_ctx = derive.validate_recipe(side)
+        self.assertIsNone(side_ctx["highlight"])
+        self.assertEqual(side_ctx["derivative_id"], derive.compute_derivative_id(side))
+
     def test_sidecar_only_recipe_is_valid(self):
         recipe = json.loads(json.dumps(MASTER_CAPTIONS))
         # keep the fixture's real ids; validation is structural and id-only
@@ -690,22 +814,26 @@ class DeriveRenderTests(unittest.TestCase):
         cls.offset_s = 0.5
         cls.off_recipe = cls.make_recipe("off")
         cls.burn_recipe = cls.make_recipe("burn+sidecar")
+        cls.karaoke_recipe = cls.make_recipe("burn+sidecar", highlight=True)
         cls.side_recipe = cls.make_recipe(
             "sidecar", render_video=False,
             ranges=[{"in_s": 0.0, "out_s": cls.source_duration}])
         cls.burn_only_recipe = cls.make_recipe("burn")
         cls.off_out = os.path.join(cls.tmp, "out-off")
         cls.burn_out = os.path.join(cls.tmp, "out-burn")
+        cls.karaoke_out = os.path.join(cls.tmp, "out-karaoke")
         cls.side_out = os.path.join(cls.tmp, "out-side")
         cls.burn_only_out = os.path.join(cls.tmp, "out-burn-only")
         cls.proc_off = cls.make("off", cls.off_recipe, cls.off_out)
         cls.proc_burn = cls.make("burn+sidecar", cls.burn_recipe, cls.burn_out)
+        cls.proc_karaoke = cls.make("karaoke", cls.karaoke_recipe, cls.karaoke_out)
         cls.proc_side = cls.make("sidecar", cls.side_recipe, cls.side_out)
         cls.proc_burn_only = cls.make("burn", cls.burn_only_recipe, cls.burn_only_out)
         cls.proc_empty_verify = cls.verify_empty()
 
     @classmethod
-    def make_recipe(cls, mode, render_video=True, ranges=None, title=None):
+    def make_recipe(cls, mode, render_video=True, ranges=None, title=None,
+                    highlight=False):
         recipe = {
             "schema": "coreback.derivative/v1",
             "set_id": cls.set_id,
@@ -741,6 +869,9 @@ class DeriveRenderTests(unittest.TestCase):
                 },
                 "style": dict(cls.style),
             }
+            if highlight:
+                recipe["captions"]["highlight"] = {"mode": "karaoke",
+                                                    "color": "#39FF14"}
         recipe["derivative_id"] = derive.compute_derivative_id(recipe)
         return recipe
 
@@ -1321,6 +1452,82 @@ class DeriveRenderTests(unittest.TestCase):
         self.assertLess(max(red[1], red[2]), 110)
         self.assertGreater(lime[1], 140)
         self.assertLess(max(lime[0], lime[2]), 110)
+
+    def test_24_progressive_karaoke_frames_and_plain_sidecars(self):
+        self.assertEqual(self.proc_karaoke.returncode, 0,
+                         self.proc_karaoke.stdout + "\n" + self.proc_karaoke.stderr)
+        doc = self.result(self.karaoke_out)
+        self.assertEqual(doc["status"], "ready")
+        self.assertTrue(doc["verification"]["all_ok"])
+        self.assertEqual(self.failed_checks(doc), [])
+        self.assertTrue(doc["verification"]["checks"]["cue_words"])
+        self.assertEqual(doc["verification"]["cue_count"], 2)
+        self.assertEqual(doc["derivative_id"], self.karaoke_recipe["derivative_id"])
+        self.assertEqual(doc["outputs"]["captions"]["srt"]["key"],
+                         "derived/sets/%s/%s/derivatives/%s/captions.es.srt"
+                         % (self.set_id, self.treatment_id,
+                            self.karaoke_recipe["derivative_id"]))
+
+        with open(os.path.join(self.karaoke_out, "captions.ass"),
+                  "r", encoding="utf-8") as ass_fh:
+            ass = ass_fh.read()
+        self.assertIn("{\\1c&H14FF39&}", ass)
+        self.assertIn("{\\1c&HFFFFFF&}", ass)
+        # The karaoke render carries the same plain sidecars as the same
+        # recipe burned without highlight.
+        for name in ("captions.es.srt", "captions.es.vtt"):
+            with open(os.path.join(self.burn_out, name), "rb") as plain_fh, \
+                    open(os.path.join(self.karaoke_out, name), "rb") as hi_fh:
+                self.assertEqual(plain_fh.read(), hi_fh.read(), name)
+
+        path = os.path.join(self.karaoke_out, "video.mp4")
+
+        def caption_colours(at_s):
+            raw = extract_rgb(path, at_s, 540, 960)
+            green = white = purple = 0
+            for index in range(0, len(raw), 3):
+                red, gre, blue = raw[index], raw[index + 1], raw[index + 2]
+                if red < 120 and gre > 150 and blue < 120:
+                    green += 1
+                elif red > 180 and gre > 180 and blue > 180:
+                    white += 1
+                elif red > 90 and blue > 140 and gre < 160:
+                    purple += 1
+            return green, white, purple
+
+        # Cue 1 words (output timeline): Hola .20, desde .44, la .72,
+        # primera .84, parte 1.22.  Cue 2: Esta 2.40, es 2.64, la 2.80,
+        # segunda 2.92, frase 3.30.  Frames are sampled just before and just
+        # after several boundaries; the red/blue source blocks never match
+        # the green fill classifier.
+        early = caption_colours(0.27)       # Hola only
+        after_desde = caption_colours(0.50)  # Hola + desde
+        after_la = caption_colours(0.75)     # Hola + desde + la
+        all_cue1 = caption_colours(1.30)     # all five words green
+        cue2_early = caption_colours(2.47)   # Esta only; cue resets to white
+        cue2_after_es = caption_colours(2.70)  # Esta + es green
+        all_cue2 = caption_colours(3.40)     # all five words green
+        for label, (green, white, purple) in (
+                ("early", early), ("after_desde", after_desde),
+                ("after_la", after_la), ("all_cue1", all_cue1),
+                ("cue2_early", cue2_early), ("cue2_after_es", cue2_after_es),
+                ("all_cue2", all_cue2)):
+            self.assertGreater(green, 80, "%s: no green fill (%r)" % (label, (green, white, purple)))
+            self.assertGreater(purple, 80, "%s: no purple contour (%r)" % (label, (green, white, purple)))
+        self.assertLess(early[0], after_desde[0], "green did not grow at desde")
+        self.assertLess(after_desde[0], after_la[0], "green did not grow at la")
+        self.assertLess(after_la[0], all_cue1[0], "green did not grow at parte")
+        self.assertGreater(early[1], after_desde[1], "unspoken white did not shrink at desde")
+        self.assertGreater(after_desde[1], after_la[1], "unspoken white did not shrink at la")
+        self.assertGreater(after_la[1], all_cue1[1], "unspoken white did not shrink at parte")
+        self.assertLess(all_cue1[1], 120, "all-spoken cue should have almost no white fill")
+        self.assertLess(cue2_early[0], all_cue1[0], "cue 2 did not reset to mostly white")
+        self.assertGreater(cue2_early[1], 200, "cue 2 needs unspoken white words at 2.47 s")
+        self.assertLess(cue2_early[0], cue2_after_es[0], "green did not grow at es")
+        self.assertGreater(cue2_early[1], cue2_after_es[1], "white did not shrink at es")
+        self.assertLess(cue2_after_es[0], all_cue2[0], "green did not grow through cue 2")
+        self.assertGreater(cue2_after_es[1], all_cue2[1], "white did not shrink through cue 2")
+        self.assertLess(all_cue2[1], 120, "all-spoken cue 2 should have almost no white fill")
 
 
 if __name__ == "__main__":

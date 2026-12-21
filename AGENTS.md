@@ -27,7 +27,7 @@ mkvprobe.py ─ provides source metadata ─▶ render.py ─▶ <stem>.edition.
 | `build_openshot.py` | Builds the `.osp` + chapter files; owns shared `load_plan()` |
 | `render.py` | Renders the cut mp4 with ffmpeg; embeds chapters |
 | `treat.py` | Renders an input-set treatment: versioned look/LUT, dedicated-mic sync, full timeline, working master + review proxy + poster + result.json |
-| `subtitles.py` | Builds SRT/VTT/ASS caption cues from a transcript JSON + offset (+ optional cut ranges) and the `shorts_portrait_v2` style; shared by `derive.py` |
+| `subtitles.py` | Builds SRT/VTT/ASS caption cues from a transcript JSON + offset (+ optional cut ranges), the `shorts_portrait_v3` style and optional progressive karaoke ASS highlighting; shared by `derive.py` |
 | `derive.py` | Renders a `coreback.derivative/v1` recipe from a ready working master: cut ranges, optional burned/sidecar captions, result.json + verification |
 | `fonts/` | Bundled caption fonts: `Roboto-Medium.ttf` (Apache-2.0, licence + provenance in `fonts/README.md`); `derive.py` copies `.ttf`/`.otf` files to `<out>/fonts` for burns |
 | `looks/<id>/v<version>/` | Versioned look registry: `spec.json` (parameters, post filters, pinned LUT SHA-256) + the exact `.cube` |
@@ -63,6 +63,15 @@ Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
   audio, BT.709/tv tags, faststart and cue bounds; `all_ok` requires all checks.
   Pre-flight validation refusals write nothing; render/verification failures
   write a failed result.json and exit nonzero.
+- **V3 + karaoke is picture-only styling.** `shorts_portrait_v3` is v2 geometry
+  with a `#D24DFF` 4 px contour. Optional `captions.highlight`
+  (`{"mode":"karaoke","color":"#39FF14"}`) is valid only on `burn`/`burn+sidecar`.
+  `build_cue_tracks()` keeps per-word spans; `format_ass(..., highlight=...)`
+  emits one timed Dialogue event per visual state using inline `\1c` fills so
+  spoken words stay green and unspoken words stay white without changing text,
+  wrap or cue times. SRT/VTT stay plain. Absent/null highlight must keep old
+  canonical JSON and ids byte-identical; extra highlight keys are ignored and
+  only `mode`/`color` enter the determinant.
 - **Looks are versioned and pinned.** `looks/<id>/v<version>/spec.json` + the
   `.cube`; the recipe pins `look.lut_sha256`, and `treat.py` refuses on any
   mismatch. Never edit a look in place.
@@ -186,6 +195,7 @@ python tests/test_viditor.py
 python tests/test_treat.py
 python tests/test_subtitles.py
 python tests/test_derive.py
+python tests/test_karaoke_render.py
 python build_openshot.py --dry-run     # keep/cut plan
 python render.py --dry-run             # exact ffmpeg command
 python render.py --limit 12 --preset ultrafast --out _preview.mp4

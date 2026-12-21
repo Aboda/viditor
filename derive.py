@@ -6,8 +6,10 @@ ready treatment working master, an optional hard-coded encode, and optional
 captions (SRT/VTT sidecars, an ASS burn, or both).  The working master and the
 ASR transcript are verified by SHA-256 before anything is written; captions are
 built by subtitles.py; cuts are done with one ffmpeg filter graph over one
-input (trim/atrim, setpts/asetpts, concat).  No LUT is applied and no raw or
-review media is read.
+input (trim/atrim, setpts/asetpts, concat).  An optional
+``captions.highlight`` (currently karaoke with a #RRGGBB colour) adds
+progressive word colouring to the ASS burn only; SRT/VTT stay plain.  No LUT is
+applied and no raw or review media is read.
 
 Outputs (in --out-dir):
   video.mp4                    only when render_video is true (H.264 High, AAC)
@@ -66,6 +68,7 @@ BITRATE_RE = re.compile(r"^[0-9]+[kKmM]?$")
 AUDIO_CODEC_NAME = "aac"
 
 CAPTION_MODES = ("sidecar", "burn", "burn+sidecar")
+HIGHLIGHT_MODES = ("karaoke",)
 X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
                 "medium", "slow", "slower", "veryslow", "placebo")
 ENCODE_KEYS = ("width", "height", "fps", "vcodec", "preset", "crf", "gop",
@@ -217,6 +220,20 @@ def derivative_determinant(recipe):
         for item in raw_ranges:
             if isinstance(item, dict):
                 ranges.append({"in_s": item.get("in_s"), "out_s": item.get("out_s")})
+    captions = recipe.get("captions")
+    if isinstance(captions, dict) and "highlight" in captions:
+        # Absent and null both mean plain captions.  The optional highlight is
+        # part of the determinant only when it is actually present, and only
+        # its two contract fields enter the canonical JSON (matching the Go
+        # struct and the operator helper).  Old v1/v2 canonical JSON and ids
+        # stay byte-for-byte identical.
+        raw_highlight = captions.get("highlight")
+        captions = dict(captions)
+        if raw_highlight is None:
+            captions.pop("highlight", None)
+        elif isinstance(raw_highlight, dict):
+            captions["highlight"] = {"mode": raw_highlight.get("mode"),
+                                     "color": raw_highlight.get("color")}
     return {
         "set_id": recipe.get("set_id"),
         "treatment_id": recipe.get("treatment_id"),
@@ -230,7 +247,7 @@ def derivative_determinant(recipe):
         "edit": {"ranges": ranges},
         "render_video": recipe.get("render_video"),
         "encode": recipe.get("encode"),
-        "captions": recipe.get("captions"),
+        "captions": captions,
     }
 
 
@@ -339,8 +356,24 @@ def _validate_captions(captions, render_video):
              "captions.source.sha256: must be 64 lowercase hex characters")
     offset = _number(source["offset_s"], "captions.source.offset_s")
     _validate_style(captions["style"])
-    return {"mode": mode, "language": language, "source": source,
-            "style": captions["style"], "offset_s": offset}
+    highlight = None
+    if "highlight" in captions and captions["highlight"] is not None:
+        raw_highlight = captions["highlight"]
+        _require(mode in ("burn", "burn+sidecar"),
+                 "captions.highlight: only valid with captions.mode burn or burn+sidecar")
+        _require(isinstance(raw_highlight, dict),
+                 "captions.highlight: must be an object or null")
+        _require(raw_highlight.get("mode") in HIGHLIGHT_MODES,
+                 "captions.highlight.mode: must be one of %s" % ", ".join(HIGHLIGHT_MODES))
+        color = raw_highlight.get("color")
+        _require(isinstance(color, str) and COLOR_RE.match(color),
+                 "captions.highlight.color: must be #RRGGBB")
+        highlight = {"mode": raw_highlight["mode"], "color": color}
+    normalized = {"mode": mode, "language": language, "source": source,
+                  "style": captions["style"], "offset_s": offset}
+    if highlight is not None:
+        normalized["highlight"] = highlight
+    return normalized
 
 
 def validate_recipe(recipe):
@@ -455,6 +488,7 @@ def validate_recipe(recipe):
         "mode": captions["mode"] if captions else None,
         "language": captions["language"] if captions else None,
         "style": captions["style"] if captions else None,
+        "highlight": captions.get("highlight") if captions else None,
         "offset_s": captions["offset_s"] if captions else 0.0,
         "sidecar": bool(captions and captions["mode"] in ("sidecar", "burn+sidecar")),
         "burn": bool(captions and captions["mode"] in ("burn", "burn+sidecar")),
@@ -591,7 +625,9 @@ def prepare_inputs(recipe, ctx, source_path, transcript_path, ffprobe):
             raise DeriveError("cannot load transcript %s: %s" % (transcript_abs, exc))
         checks["transcript_loaded"] = True
         try:
-            cues = list(subtitles.build_cues(
+            builder = (subtitles.build_cue_tracks if ctx["highlight"] is not None
+                       else subtitles.build_cues)
+            cues = list(builder(
                 transcript,
                 offset_s=ctx["offset_s"],
                 ranges=[dict(item) for item in ctx["ranges"]],
@@ -610,6 +646,8 @@ def prepare_inputs(recipe, ctx, source_path, transcript_path, ffprobe):
         checks["cues_built"] = True
         checks["cue_count"] = True
         checks["cue_bounds"] = _cues_bounds_ok(cues, ctx["target_duration_s"])
+        if ctx["highlight"] is not None:
+            checks["cue_words"] = _cue_words_ok(cues)
         inputs["transcript"] = {
             "path": transcript_abs,
             "sha256": transcript_sha,
@@ -635,6 +673,36 @@ def _cues_bounds_ok(cues, target_duration):
         if previous_end is not None and start < previous_end - 1e-9:
             return False
         previous_end = end
+    return True
+
+
+def _cue_words_ok(cues):
+    """Every karaoke cue keeps its exact word order and spans inside the cue."""
+    for cue in cues:
+        words = cue.get("words")
+        if not isinstance(words, list) or not words:
+            return False
+        texts = []
+        cue_start = float(cue["start"])
+        cue_end = float(cue["end"])
+        for word in words:
+            if not isinstance(word, dict):
+                return False
+            text = word.get("text")
+            if not isinstance(text, str) or not text.strip():
+                return False
+            try:
+                start = float(word["start"])
+                end = float(word["end"])
+            except (TypeError, ValueError, KeyError):
+                return False
+            if not (math.isfinite(start) and math.isfinite(end)):
+                return False
+            if start < cue_start - 1e-9 or end > cue_end + 1e-9 or end < start - 1e-9:
+                return False
+            texts.append(text)
+        if " ".join(texts) != " ".join(str(cue.get("text", "")).split()):
+            return False
     return True
 
 
@@ -1108,6 +1176,9 @@ def _command_log_text(ctx, version, command, out_dir, source_input,
                                       for item in ctx["ranges"]))
     lines.append("captions %s%s" % (ctx["mode"] or "off",
                                     (" language %s" % ctx["language"]) if ctx["language"] else ""))
+    if ctx.get("highlight"):
+        lines.append("highlight %s %s (burned ASS word colours)"
+                     % (ctx["highlight"]["mode"], ctx["highlight"]["color"]))
     lines.append("cwd: %s" % out_dir)
     lines.append("")
     lines.append("## video")
@@ -1140,7 +1211,8 @@ def _write_text(path, text):
 def _write_ass(ctx, out_dir, cues):
     ass_text = subtitles.format_ass(
         cues, style=ctx["style"], width=ctx["encode"]["width"],
-        height=ctx["encode"]["height"], duration_s=ctx["target_duration_s"])
+        height=ctx["encode"]["height"], duration_s=ctx["target_duration_s"],
+        highlight=ctx.get("highlight"))
     _write_text(os.path.join(out_dir, "captions.ass"), ass_text)
 
 
@@ -1305,6 +1377,9 @@ def print_dry_run(ctx, prep, ffmpeg, out_dir):
         print("  %d cue(s); bounds ok; max end %.3f s"
               % (len(prep["cues"]),
                  max((float(cue["end"]) for cue in prep["cues"]), default=0.0)))
+        if ctx.get("highlight"):
+            print("  highlight: %s %s (progressive, burned into the video)"
+                  % (ctx["highlight"]["mode"], ctx["highlight"]["color"]))
     else:
         print("captions: off")
     if ctx["render_video"]:

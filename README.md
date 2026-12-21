@@ -163,6 +163,7 @@ python tests/test_viditor.py
 python tests/test_treat.py
 python tests/test_subtitles.py
 python tests/test_derive.py
+python tests/test_karaoke_render.py
 ```
 
 ## Treatments (input-set preparation)
@@ -232,19 +233,27 @@ bounds. `--dry-run` validates without writing; `--verify-only` rechecks an
 existing render; `--force` rerenders. A ready derivative is only one whose
 `result.json` has `verification.all_ok: true` and matching output hashes.
 
-The current default caption style is `shorts_portrait_v2`: Roboto Medium at
-48 px, white body (`#FFFFFF`), bright purple/pink outline (`#FF2BD6`, 4 px),
-one-pixel shadow, 70 px side margins and a 560 px bottom margin (about 50%
-closer to picture centre than v1's 220 px). v1 recipes already in R2 keep their
-embedded v1 style and remain valid; style changes create a new derivative id.
+The current default caption style is `shorts_portrait_v3`: Roboto Medium at
+48 px, white body (`#FFFFFF`), purple `#D24DFF` outline (4 px), one-pixel shadow,
+70 px side margins and a 560 px bottom margin (the v2 placement, about 50%
+closer to picture centre than v1's 220 px). v1 and v2 recipes already in R2 keep
+their embedded styles and remain valid; style changes create a new derivative
+id.
+
+An optional `captions.highlight` object (`{"mode":"karaoke","color":"#39FF14"}`)
+adds **progressive karaoke** to a burn or burn+sidecar recipe. Each word starts
+white and switches to the highlight colour at its spoken start, staying that
+colour for the rest of the cue; unspoken words stay white. The colour state is
+baked into the ASS/MP4 via timed Dialogue events and inline `\1c` fills, so no
+platform caption renderer is needed. Cue text, order, punctuation, wrapping and
+timing do not change; SRT/VTT stay plain text and do not carry styling.
+Martha fills the green karaoke object by default for new burn requests.
 
 The real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
-§10–§11: full-master Spanish sidecars and the v2 32.4 s B04 sample (Roboto
-Medium, white body, bright purple/pink border, moved toward picture centre).
-The next caption milestone is handed off, not implemented here: style v3 uses a
-more purple `#D24DFF` contour and progressive karaoke highlighting in bright
-green `#39FF14` burned into the video (see
-`projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md`).
+§10–§12: the v1/v2 history, full-master Spanish sidecars, and the v3 32.4 s B04
+sample (`d-65879d98265a29af`; 11 cues; 972 frames) with the purple contour and
+progressive green karaoke burned into the video. The owner's final caption
+brief is `projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md`.
 `render.py` and `edition.json` remain the older single-source editorial path;
 they do not enforce a working-master source or burn captions.
 
