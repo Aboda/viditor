@@ -241,6 +241,10 @@ embedded v1 style and remain valid; style changes create a new derivative id.
 The real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
 §10–§11: full-master Spanish sidecars and the v2 32.4 s B04 sample (Roboto
 Medium, white body, bright purple/pink border, moved toward picture centre).
+The next caption milestone is handed off, not implemented here: style v3 uses a
+more purple `#D24DFF` contour and progressive karaoke highlighting in bright
+green `#39FF14` burned into the video (see
+`projects/martha/docs/KARAOKE-CAPTIONS-HANDOFF.md`).
 `render.py` and `edition.json` remain the older single-source editorial path;
 they do not enforce a working-master source or burn captions.
 
