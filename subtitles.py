@@ -48,19 +48,21 @@ import sys
 
 TOOL = "viditor-subtitles/1"
 
-# Resolved style object from projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md.
+# Resolved default style (v2, owner feedback 2026-12-20) from
+# projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md. v1 recipes already in R2
+# keep their own resolved style object and remain valid.
 DEFAULT_STYLE = {
-    "name": "shorts_portrait_v1",
-    "font": "DejaVu Sans",
+    "name": "shorts_portrait_v2",
+    "font": "Roboto Medium",
     "font_size": 48,
-    "bold": True,
+    "bold": False,
     "primary_color": "#FFFFFF",
-    "outline_color": "#000000",
-    "outline": 3,
+    "outline_color": "#FF2BD6",
+    "outline": 4,
     "shadow": 1,
     "margin_l": 70,
     "margin_r": 70,
-    "margin_v": 220,
+    "margin_v": 560,
     "alignment": 2,
     "max_line_chars": 32,
     "max_lines": 2,

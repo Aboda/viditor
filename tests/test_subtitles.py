@@ -154,17 +154,17 @@ class CaptionCase(unittest.TestCase):
 class StyleTests(unittest.TestCase):
     def test_default_style_matches_contract(self):
         self.assertEqual(st.DEFAULT_STYLE, {
-            "name": "shorts_portrait_v1",
-            "font": "DejaVu Sans",
+            "name": "shorts_portrait_v2",
+            "font": "Roboto Medium",
             "font_size": 48,
-            "bold": True,
+            "bold": False,
             "primary_color": "#FFFFFF",
-            "outline_color": "#000000",
-            "outline": 3,
+            "outline_color": "#FF2BD6",
+            "outline": 4,
             "shadow": 1,
             "margin_l": 70,
             "margin_r": 70,
-            "margin_v": 220,
+            "margin_v": 560,
             "alignment": 2,
             "max_line_chars": 32,
             "max_lines": 2,
@@ -175,17 +175,17 @@ class StyleTests(unittest.TestCase):
         })
 
     def test_partial_override_keeps_defaults_and_does_not_mutate(self):
-        override = {"max_cue_chars": 30, "bold": False}
+        override = {"max_cue_chars": 30, "bold": True}
         resolved = st.resolve_style(override)
         self.assertEqual(resolved["max_cue_chars"], 30)
-        self.assertFalse(resolved["bold"])
-        self.assertEqual(resolved["font"], "DejaVu Sans")
+        self.assertTrue(resolved["bold"])
+        self.assertEqual(resolved["font"], "Roboto Medium")
         self.assertEqual(resolved["max_cue_duration_s"], 5.0)
-        self.assertEqual(resolved["name"], "shorts_portrait_v1")
+        self.assertEqual(resolved["name"], "shorts_portrait_v2")
         self.assertTrue(set(st.DEFAULT_STYLE) <= set(resolved))
-        self.assertEqual(override, {"max_cue_chars": 30, "bold": False})
+        self.assertEqual(override, {"max_cue_chars": 30, "bold": True})
         self.assertEqual(st.DEFAULT_STYLE["max_cue_chars"], 62)
-        self.assertTrue(st.DEFAULT_STYLE["bold"])
+        self.assertFalse(st.DEFAULT_STYLE["bold"])
 
     def test_invalid_style_values_fall_back(self):
         resolved = st.resolve_style({
@@ -206,7 +206,7 @@ class StyleTests(unittest.TestCase):
             self.assertEqual(resolved[key], st.DEFAULT_STYLE[key], key)
 
     def test_preset_name_unknown_preset_and_bad_type(self):
-        self.assertEqual(st.resolve_style("shorts_portrait_v1"), st.DEFAULT_STYLE)
+        self.assertEqual(st.resolve_style("shorts_portrait_v2"), st.DEFAULT_STYLE)
         with self.assertRaises(st.SubtitleError):
             st.resolve_style("no_such_style")
         with self.assertRaises(st.SubtitleError):
@@ -1088,13 +1088,13 @@ class AssTests(CaptionCase):
         lookup = self.style_lookup(ass)
         self.assertEqual(lookup, {
             "Name": "Default",
-            "Fontname": "DejaVu Sans",
+            "Fontname": "Roboto Medium",
             "Fontsize": "48",
             "PrimaryColour": "&H00FFFFFF",
             "SecondaryColour": "&H00FFFFFF",
-            "OutlineColour": "&H00000000",
-            "BackColour": "&H80000000",
-            "Bold": "-1",
+            "OutlineColour": "&H00D62BFF",
+            "BackColour": "&H80D62BFF",
+            "Bold": "0",
             "Italic": "0",
             "Underline": "0",
             "StrikeOut": "0",
@@ -1103,12 +1103,12 @@ class AssTests(CaptionCase):
             "Spacing": "0",
             "Angle": "0",
             "BorderStyle": "1",
-            "Outline": "3",
+            "Outline": "4",
             "Shadow": "1",
             "Alignment": "2",
             "MarginL": "70",
             "MarginR": "70",
-            "MarginV": "220",
+            "MarginV": "560",
             "Encoding": "1",
         })
 
@@ -1436,14 +1436,14 @@ class CliTests(unittest.TestCase):
             self.assertEqual(entry["size_bytes"], len(data))
             self.assertEqual(entry["sha256"], hashlib.sha256(data).hexdigest())
         ass = read_text(summary["files"]["ass"])
-        self.assertIn("Style: Default,DejaVu Sans,40,", ass)
+        self.assertIn("Style: Default,Roboto Medium,40,", ass)
         # the custom bold:false and font_size:40 really reach the ASS style
         style_line = next(line for line in ass.splitlines() if line.startswith("Style: "))
         fields = style_line[len("Style: "):].split(",")
         names = next(line for line in ass.splitlines()
                      if line.startswith("Format: Name, Fontname"))[len("Format: "):].split(", ")
         lookup = dict(zip(names, fields))
-        self.assertEqual(lookup["Fontname"], "DejaVu Sans")
+        self.assertEqual(lookup["Fontname"], "Roboto Medium")
         self.assertEqual(lookup["Fontsize"], "40")
         self.assertEqual(lookup["Bold"], "0")
         self.assertEqual(lookup["PrimaryColour"], "&H00FFFFFF")

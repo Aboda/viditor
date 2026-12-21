@@ -339,10 +339,10 @@ SAMPLE_B04 = {
             "offset_s": 40.441,
         },
         "style": {
-            "name": "shorts_portrait_v1", "font": "DejaVu Sans", "font_size": 48,
-            "bold": True, "primary_color": "#FFFFFF", "outline_color": "#000000",
-            "outline": 3, "shadow": 1, "margin_l": 70, "margin_r": 70,
-            "margin_v": 220, "alignment": 2, "max_line_chars": 32,
+            "name": "shorts_portrait_v2", "font": "Roboto Medium", "font_size": 48,
+            "bold": False, "primary_color": "#FFFFFF", "outline_color": "#FF2BD6",
+            "outline": 4, "shadow": 1, "margin_l": 70, "margin_r": 70,
+            "margin_v": 560, "alignment": 2, "max_line_chars": 32,
             "max_lines": 2, "max_cue_chars": 62, "max_cue_duration_s": 5.0,
             "min_cue_duration_s": 0.8, "max_word_gap_s": 1.5,
         },
@@ -352,7 +352,7 @@ SAMPLE_B04 = {
     "notes": "Ready sample from the Crisp Cool working master; burned captions for review; ASR text unchanged.",
     "created_by": "andthenbeyond@gmail.com",
     "created_at": "2026-12-20T23:09:17Z",
-    "derivative_id": "d-08ecf2ffc83561da",
+    "derivative_id": "d-f9951f6487233000",
 }
 
 MASTER_CAPTIONS = {
@@ -387,7 +387,7 @@ MASTER_CAPTIONS = {
     "notes": "Full working-master timeline; ASR subtitles, no corrections yet.",
     "created_by": "andthenbeyond@gmail.com",
     "created_at": "2026-12-20T23:09:17Z",
-    "derivative_id": "d-9015978414db6d6d",
+    "derivative_id": "d-74cc690f35109bbf",
 }
 
 PLAIN_SOURCE_SHA = "a" * 64
@@ -445,11 +445,11 @@ def reseal(recipe):
 
 class DerivativeIdTests(unittest.TestCase):
     def test_real_pair_vectors_match_shared_contract(self):
-        self.assertEqual(derive.compute_derivative_id(SAMPLE_B04), "d-08ecf2ffc83561da")
-        self.assertEqual(derive.compute_derivative_id(MASTER_CAPTIONS), "d-9015978414db6d6d")
+        self.assertEqual(derive.compute_derivative_id(SAMPLE_B04), "d-f9951f6487233000")
+        self.assertEqual(derive.compute_derivative_id(MASTER_CAPTIONS), "d-74cc690f35109bbf")
         # Both real recipes pass the full recipe validation.
         b04 = derive.validate_recipe(json.loads(json.dumps(SAMPLE_B04)))
-        self.assertEqual(b04["derivative_id"], "d-08ecf2ffc83561da")
+        self.assertEqual(b04["derivative_id"], "d-f9951f6487233000")
         self.assertEqual(b04["mode"], "burn+sidecar")
         self.assertEqual(b04["expected_frames"], 972)
         self.assertAlmostEqual(b04["target_duration_s"], 32.4, places=6)
@@ -470,7 +470,7 @@ class DerivativeIdTests(unittest.TestCase):
         self.assertNotIn("derivative_id", det)
         self.assertNotIn("schema", det)
         canonical = derive.canonical_json(det)
-        self.assertEqual(len(canonical.encode("utf-8")), 1303)
+        self.assertEqual(len(canonical.encode("utf-8")), 1306)
         self.assertIn('"in_s":379.441', canonical)
         self.assertIn('"fps":30', canonical)
 
@@ -923,6 +923,9 @@ class DeriveRenderTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.burn_out, "captions.ass")))
         command = " ".join(doc["render"]["command"])
         self.assertIn("ass=captions.ass", command)
+        self.assertIn("ass=captions.ass:fontsdir=fonts", command)
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.burn_out, "fonts", "Roboto-Medium.ttf")))
         # The burned output additionally carries the two sidecars.
         caps = doc["outputs"]["captions"]
         self.assertEqual(caps["language"], "es")

@@ -35,12 +35,14 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FONTS_DIR = os.path.join(BASE_DIR, "fonts")
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
@@ -659,7 +661,10 @@ def build_filter(ctx):
         "setsar=1",
     ]
     if ctx["burn"]:
-        video_chain.append("ass=captions.ass")
+        # fonts/ beside this script are copied into out_dir/fonts so the
+        # render never depends on a system-installed Roboto Medium.  The filter
+        # runs with cwd=out_dir, so the bare relative path needs no escaping.
+        video_chain.append("ass=captions.ass:fontsdir=fonts")
     video_chain.extend([
         "format=yuv420p",
         "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
@@ -1145,6 +1150,28 @@ def _write_sidecars(ctx, out_dir, cues):
         duration_s=ctx["target_duration_s"])
 
 
+def _copy_fonts(out_dir):
+    """Copy the bundled caption fonts beside the ASS so libass resolves them.
+
+    Only .ttf/.otf files are copied: libass scans the whole fontsdir and logs
+    errors for non-font files such as the licence text.  An empty directory is
+    still created; system fonts remain a fallback for non-bundled style names.
+    """
+    target = os.path.join(out_dir, "fonts")
+    os.makedirs(target, exist_ok=True)
+    copied = []
+    if not os.path.isdir(FONTS_DIR):
+        return copied
+    for name in sorted(os.listdir(FONTS_DIR)):
+        if not name.lower().endswith((".ttf", ".otf")):
+            continue
+        source = os.path.join(FONTS_DIR, name)
+        if os.path.isfile(source):
+            shutil.copyfile(source, os.path.join(target, name))
+            copied.append(name)
+    return copied
+
+
 def render(ctx, prep, out_dir, ffmpeg, ffprobe, version, rendered_by):
     """Render the derivative into out_dir and write result.json."""
     os.makedirs(out_dir, exist_ok=True)
@@ -1176,10 +1203,11 @@ def render(ctx, prep, out_dir, ffmpeg, ffprobe, version, rendered_by):
     if ctx["burn"]:
         try:
             _write_ass(ctx, out_dir, cues)
+            _copy_fonts(out_dir)
         except Exception as exc:
             checks = dict(prep["checks"])
             checks["captions_ass_built"] = False
-            return failed("cannot write captions.ass: %s" % exc, checks)
+            return failed("cannot write captions.ass or its fonts: %s" % exc, checks)
     if ctx["sidecar"]:
         try:
             _write_sidecars(ctx, out_dir, cues)

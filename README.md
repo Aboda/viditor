@@ -225,14 +225,22 @@ the ASR text is kept verbatim, including errors.
 `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`): it verifies the working
 master's SHA-256/size/duration and the transcript's SHA-256, applies ordered
 `edit.ranges` with `trim`/`atrim` and `concat`, optionally burns `captions.ass`
-via libass, writes `video.mp4` plus `captions.<lang>.srt`/`.vtt`, and verifies
+via libass (bundled `fonts/Roboto-Medium.ttf` is copied to `<out>/fonts` and
+passed as `fontsdir=fonts`), writes `video.mp4` plus `captions.<lang>.srt`/`.vtt`, and verifies
 dimensions, fps, frame count, duration, audio, BT.709 tags, faststart and cue
 bounds. `--dry-run` validates without writing; `--verify-only` rechecks an
 existing render; `--force` rerenders. A ready derivative is only one whose
 `result.json` has `verification.all_ok: true` and matching output hashes.
 
-The first real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
-§10: full-master Spanish sidecars and a 32.4 s B04 sample with burned captions.
+The current default caption style is `shorts_portrait_v2`: Roboto Medium at
+48 px, white body (`#FFFFFF`), bright purple/pink outline (`#FF2BD6`, 4 px),
+one-pixel shadow, 70 px side margins and a 560 px bottom margin (about 50%
+closer to picture centre than v1's 220 px). v1 recipes already in R2 keep their
+embedded v1 style and remain valid; style changes create a new derivative id.
+
+The real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
+§10–§11: full-master Spanish sidecars and the v2 32.4 s B04 sample (Roboto
+Medium, white body, bright purple/pink border, moved toward picture centre).
 `render.py` and `edition.json` remain the older single-source editorial path;
 they do not enforce a working-master source or burn captions.
 

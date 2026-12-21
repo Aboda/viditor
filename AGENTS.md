@@ -27,8 +27,9 @@ mkvprobe.py ─ provides source metadata ─▶ render.py ─▶ <stem>.edition.
 | `build_openshot.py` | Builds the `.osp` + chapter files; owns shared `load_plan()` |
 | `render.py` | Renders the cut mp4 with ffmpeg; embeds chapters |
 | `treat.py` | Renders an input-set treatment: versioned look/LUT, dedicated-mic sync, full timeline, working master + review proxy + poster + result.json |
-| `subtitles.py` | Builds SRT/VTT/ASS caption cues from a transcript JSON + offset (+ optional cut ranges) and the `shorts_portrait_v1` style; shared by `derive.py` |
+| `subtitles.py` | Builds SRT/VTT/ASS caption cues from a transcript JSON + offset (+ optional cut ranges) and the `shorts_portrait_v2` style; shared by `derive.py` |
 | `derive.py` | Renders a `coreback.derivative/v1` recipe from a ready working master: cut ranges, optional burned/sidecar captions, result.json + verification |
+| `fonts/` | Bundled caption fonts: `Roboto-Medium.ttf` (Apache-2.0, licence + provenance in `fonts/README.md`); `derive.py` copies `.ttf`/`.otf` files to `<out>/fonts` for burns |
 | `looks/<id>/v<version>/` | Versioned look registry: `spec.json` (parameters, post filters, pinned LUT SHA-256) + the exact `.cube` |
 | `upload_youtube.py` | Uploads via YouTube Data API v3 |
 | `youtube_auth.py` | One-time OAuth consent → `youtube_token.json` |
@@ -55,11 +56,13 @@ Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
   sync offset; no correction gate. A changed range/caption style/transcript adds
   a new derivative id, never edits a previous one.
 - **Burn only via ASS, then verify.** `derive.py` writes `captions.ass` in the
-  out-dir and runs ffmpeg with that out-dir as cwd so libass needs only the bare
-  relative filename. After the render, check duration, frame count, dimensions,
-  fps, audio, BT.709/tv tags, faststart and cue bounds; `all_ok` requires all
-  checks. Pre-flight validation refusals write nothing; render/verification
-  failures write a failed result.json and exit nonzero.
+  out-dir, copies the bundled fonts to `out-dir/fonts`, and runs ffmpeg with the
+  out-dir as cwd so libass needs only the bare relative filename and font dir:
+  `ass=captions.ass:fontsdir=fonts`. Never rely on Roboto being installed on
+  the machine. After the render, check duration, frame count, dimensions, fps,
+  audio, BT.709/tv tags, faststart and cue bounds; `all_ok` requires all checks.
+  Pre-flight validation refusals write nothing; render/verification failures
+  write a failed result.json and exit nonzero.
 - **Looks are versioned and pinned.** `looks/<id>/v<version>/spec.json` + the
   `.cube`; the recipe pins `look.lut_sha256`, and `treat.py` refuses on any
   mismatch. Never edit a look in place.
