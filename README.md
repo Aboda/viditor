@@ -165,6 +165,7 @@ python tests/test_subtitles.py
 python tests/test_derive.py
 python tests/test_karaoke_render.py
 python tests/test_marker_current_render.py
+python tests/test_letterbox_render.py
 ```
 
 ## Treatments (input-set preparation)
@@ -272,6 +273,22 @@ sample) applies linear gain to the output audio before AAC; absent/null is
 unity. It is valid only with `render_video:true`; `derive.py` verifies the
 decoded true peak (must be below 0 dBFS) and integrated loudness when audio is
 present. There is no automatic normalisation or limiter.
+
+An optional top-level `letterbox` object
+(`{"top_pct": number, "bottom_pct": number}`) removes that percentage of the
+encoded frame height from the top and bottom and fills those rows with opaque
+black bars (e.g. `{"top_pct": 20, "bottom_pct": 20}` at 1080×1920 leaves the
+middle band rows 384–1535 = 1080×1152 and black rows 0–383 / 1536–1919). The
+middle band keeps the full output width and its pixel positions (no scaling);
+burned captions are drawn on the full frame afterwards. It is valid only with
+`render_video:true`; both percentages are required, `0 <= v < 100`, their sum is
+positive and below 100, and the rounded bar heights (half-up at the encode
+height) must be even rows for yuv420p. `derive.py` records
+`verification.letterbox` and adds `letterbox_bars_black` and
+`letterbox_content_visible` checks (one decoded mid-video greyscale frame).
+Absent/null is the plain full frame and is omitted from the determinant, so old
+recipes keep their ids. Extra keys are ignored; only the two fields enter the
+determinant.
 
 The real outputs are recorded in `projects/martha/docs/SUBTITLES-AND-DERIVATIVES.md`
 §10–§15: the v1/v2 history, full-master Spanish sidecars, the v3 karaoke sample

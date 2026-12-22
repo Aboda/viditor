@@ -679,6 +679,49 @@ class DerivativeIdTests(unittest.TestCase):
         self.assertEqual(derive.compute_derivative_id(SAMPLE_B04_MARKER_AUDIO),
                          "d-d3d2163a5cab7d1e")
 
+    def test_letterbox_vector_and_determinant(self):
+        # B04 + marker_current + audio 28.6 + letterbox 20/20 (the benchmark
+        # geometry) and its no-audio sibling.
+        boxed = marker_current_recipe(28.6)
+        boxed["letterbox"] = {"top_pct": 20, "bottom_pct": 20}
+        reseal(boxed)
+        self.assertEqual(derive.compute_derivative_id(boxed),
+                         "d-34b32461876698de")
+        ctx = derive.validate_recipe(json.loads(json.dumps(boxed)))
+        self.assertEqual(ctx["letterbox"], {"top_pct": 20.0, "bottom_pct": 20.0})
+        self.assertEqual(ctx["letterbox_px"], (384, 384))
+        canonical = derive.canonical_json(derive.derivative_determinant(boxed))
+        self.assertIn('"letterbox":{"bottom_pct":20,"top_pct":20}', canonical)
+        self.assertTrue(canonical.startswith(
+            '{"audio":{"gain_db":28.6},"captions":{"highlight":'), canonical[:80])
+
+        boxed_plain = marker_current_recipe()
+        boxed_plain["letterbox"] = {"top_pct": 20, "bottom_pct": 20}
+        self.assertEqual(derive.compute_derivative_id(boxed_plain),
+                         "d-04f477ace45bdf7c")
+
+        marker_boxed = json.loads(json.dumps(SAMPLE_B04_MARKER_AUDIO))
+        marker_boxed["letterbox"] = {"top_pct": 20, "bottom_pct": 20}
+        self.assertEqual(derive.compute_derivative_id(marker_boxed),
+                         "d-0050211fe51e7c7b")
+
+        # Absent/null letterbox is omitted: every existing id is unchanged.
+        with_null = json.loads(json.dumps(SAMPLE_B04_MARKER_CURRENT_AUDIO))
+        with_null["letterbox"] = None
+        self.assertEqual(derive.compute_derivative_id(with_null),
+                         "d-2c511fa3255d7007")
+        self.assertNotIn('"letterbox"', derive.canonical_json(
+            derive.derivative_determinant(with_null)))
+        # Extra keys are ignored / projected away; the percentages change the id.
+        extra = json.loads(json.dumps(boxed))
+        extra["letterbox"]["ignored"] = "bars"
+        self.assertEqual(derive.compute_derivative_id(extra),
+                         "d-34b32461876698de")
+        changed = json.loads(json.dumps(boxed))
+        changed["letterbox"]["top_pct"] = 10
+        self.assertNotEqual(derive.compute_derivative_id(changed),
+                            "d-34b32461876698de")
+
     def test_every_determinant_field_changes_the_id(self):
         base = derive.compute_derivative_id(SAMPLE_B04)
         mutations = (
@@ -701,6 +744,8 @@ class DerivativeIdTests(unittest.TestCase):
             lambda r: r["captions"]["source"].__setitem__("sha256", "0" * 64),
             lambda r: r["captions"]["style"].__setitem__("font_size", 49),
             lambda r: r["captions"]["style"].__setitem__("primary_color", "#FFEEEE"),
+            lambda r: r.__setitem__("letterbox", {"top_pct": 20, "bottom_pct": 20}),
+            lambda r: r.__setitem__("letterbox", {"top_pct": 10, "bottom_pct": 20}),
         )
         for index, mutate in enumerate(mutations):
             changed = json.loads(json.dumps(SAMPLE_B04))
@@ -1012,6 +1057,99 @@ class RecipeValidationTests(unittest.TestCase):
         reseal(side)
         self.assertIsNone(derive.validate_recipe(side)["audio"])
         self.assertTrue(ctx["sidecar"])
+
+    def test_letterbox_validation_projection_and_filter(self):
+        self.assertEqual(derive.LETTERBOX_KEYS, ("top_pct", "bottom_pct"))
+        recipe = plain_recipe()
+        recipe["letterbox"] = {"top_pct": 20, "bottom_pct": 20}
+        reseal(recipe)
+        ctx = derive.validate_recipe(recipe)
+        self.assertEqual(ctx["letterbox"], {"top_pct": 20.0, "bottom_pct": 20.0})
+        self.assertEqual(ctx["letterbox_px"], (192, 192))
+        chain = derive.build_filter(ctx)
+        self.assertIn("setsar=1,crop=540:576:0:192,pad=540:960:0:192:black",
+                      chain)
+        self.assertIn("letterbox top 20% bottom 20%", ctx["comment"])
+        self.assertEqual(ctx["encode"]["height"], 960)
+
+        # No letterbox keeps the pre-existing filter graph (no crop/pad).
+        plain_ctx = derive.validate_recipe(plain_recipe())
+        plain_chain = derive.build_filter(plain_ctx)
+        self.assertNotIn("crop=", plain_chain)
+        self.assertNotIn("pad=", plain_chain)
+        self.assertNotIn("letterbox", plain_ctx["comment"])
+        self.assertIsNone(plain_ctx["letterbox"])
+        self.assertIsNone(plain_ctx["letterbox_px"])
+
+        # Absent/null is the same recipe (old ids unchanged); extra keys are
+        # ignored and projected away.
+        with_null = plain_recipe()
+        with_null["letterbox"] = None
+        reseal(with_null)
+        self.assertEqual(derive.compute_derivative_id(plain_recipe()),
+                         derive.compute_derivative_id(with_null))
+        extra = json.loads(json.dumps(recipe))
+        extra["letterbox"]["ignored"] = True
+        reseal(extra)
+        self.assertEqual(derive.compute_derivative_id(extra),
+                         derive.compute_derivative_id(recipe))
+        self.assertEqual(derive.validate_recipe(extra)["letterbox"],
+                         {"top_pct": 20.0, "bottom_pct": 20.0})
+
+        # Asymmetric bars and a rounding case: 10% / 20% of 960 -> 96 / 192;
+        # 12.5% top -> 120; 33.75% bottom of 1080 -> 364.5 -> 365 (odd: refused).
+        asym = plain_recipe()
+        asym["letterbox"] = {"top_pct": 10, "bottom_pct": 20}
+        reseal(asym)
+        asym_ctx = derive.validate_recipe(asym)
+        self.assertEqual(asym_ctx["letterbox_px"], (96, 192))
+        self.assertIn("crop=540:672:0:96,pad=540:960:0:96:black",
+                      derive.build_filter(asym_ctx))
+        self.assertIn("letterbox top 10% bottom 20%", asym_ctx["comment"])
+
+        self.assertRefused("letterbox: must be an object",
+                           lambda r: r.__setitem__("letterbox", "bars"))
+        self.assertRefused("letterbox.top_pct: required",
+                           lambda r: r.__setitem__("letterbox", {"bottom_pct": 20}))
+        self.assertRefused("letterbox.bottom_pct: required",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": 20}))
+        self.assertRefused("letterbox.top_pct",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": "20", "bottom_pct": 20}))
+        self.assertRefused("letterbox.top_pct",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": -1, "bottom_pct": 20}))
+        self.assertRefused("letterbox.bottom_pct",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": 20, "bottom_pct": 100}))
+        self.assertRefused("below 100",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": 60, "bottom_pct": 40}))
+        self.assertRefused("must be positive",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": 0, "bottom_pct": 0}))
+        self.assertRefused("cover 0 rows",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": 0.01, "bottom_pct": 0.01}))
+        # 960 * 0.3375 = 324 -> even; use 960 * 0.33 = 316.8 -> 317 rows (odd).
+        self.assertRefused("even number of rows",
+                           lambda r: r.__setitem__("letterbox", {"top_pct": 33, "bottom_pct": 20}))
+        # A letterbox only exists on a rendered video.
+        self.assertRefused("render_video:false",
+                           lambda r: (r.__setitem__("render_video", False),
+                                      r.__setitem__("encode", None),
+                                      r["captions"].__setitem__("mode", "sidecar"),
+                                      r.__setitem__("letterbox", {"top_pct": 20, "bottom_pct": 20})))
+        # The bar-black test helper is strict about both bars.
+        good = {"top_bar_mean": 0.0, "top_bar_bright": 0,
+                "bottom_bar_mean": 0.1, "bottom_bar_bright": 2}
+        self.assertTrue(derive._letterbox_bars_black(good, 192, 192))
+        self.assertTrue(derive._letterbox_bars_black(good, 0, 0))
+        self.assertFalse(derive._letterbox_bars_black(
+            dict(good, top_bar_mean=9.0), 192, 192))
+        self.assertFalse(derive._letterbox_bars_black(
+            dict(good, bottom_bar_bright=41), 192, 192))
+        one_sided = plain_recipe()
+        one_sided["letterbox"] = {"top_pct": 20, "bottom_pct": 0}
+        reseal(one_sided)
+        one_ctx = derive.validate_recipe(one_sided)
+        self.assertEqual(one_ctx["letterbox_px"], (192, 0))
+        self.assertIn("crop=540:768:0:192,pad=540:960:0:192:black",
+                      derive.build_filter(one_ctx))
 
     def test_notes_created_by_created_at_are_optional_and_excluded(self):
         recipe = plain_recipe()

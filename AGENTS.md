@@ -90,6 +90,20 @@ Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
   AAC and is omitted from the determinant when absent/null. `derive.py` records
   decoded true peak/integrated loudness and requires true peak < 0 dBFS; there
   is no automatic normalisation or limiter. Extra audio keys are projected away.
+- **Optional letterbox.** Top-level `letterbox: {"top_pct": number,
+  "bottom_pct": number}` (only with rendered video) removes that percentage of
+  the encoded frame height from the top and bottom and fills those rows with
+  opaque black: filter `crop=W:contentH:0:top_px,pad=W:H:0:top_px:black` after
+  `setsar` and before `ass`. The middle band keeps the full width and pixel
+  positions (no scaling); captions are drawn on the full frame afterwards.
+  Percentages are 0..<100, sum >0 and <100; bar rows are rounded half-up at
+  `encode.height` and must be even (yuv420p). Absent/null is omitted from the
+  determinant and keeps old ids; only `top_pct`/`bottom_pct` enter it (extra
+  keys are projected away). `derive.py` records `verification.letterbox` and
+  adds `letterbox_bars_black` / `letterbox_content_visible` checks from one
+  decoded mid-video greyscale frame (bars mean <= 8 and bright px <= 40;
+  content max >= 64). `create_derivative` has no input for it yet: a direct
+  recipe selects it.
 - **Looks are versioned and pinned.** `looks/<id>/v<version>/spec.json` + the
   `.cube`; the recipe pins `look.lut_sha256`, and `treat.py` refuses on any
   mismatch. Never edit a look in place.
@@ -215,6 +229,7 @@ python tests/test_subtitles.py
 python tests/test_derive.py
 python tests/test_karaoke_render.py
 python tests/test_marker_current_render.py
+python tests/test_letterbox_render.py
 python build_openshot.py --dry-run     # keep/cut plan
 python render.py --dry-run             # exact ffmpeg command
 python render.py --limit 12 --preset ultrafast --out _preview.mp4

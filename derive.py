@@ -16,6 +16,13 @@ SRT/VTT stay plain.  An optional top-level ``audio`` object
 absent/null means unity gain.  No LUT is applied and no raw or review media is
 read.
 
+An optional top-level ``letterbox`` object (``{"top_pct": number,
+"bottom_pct": number}``) removes that percentage of the encoded frame's height
+from the top and bottom and fills those rows with opaque black bars: the
+remaining middle band keeps the full output width and its pixel positions (no
+scaling), and burned captions are drawn on the full frame afterwards.  Absent
+or null means the plain full frame and is omitted from the determinant.
+
 Outputs (in --out-dir):
   video.mp4                    only when render_video is true (H.264 High, AAC)
   captions.<language>.srt/.vtt when captions mode is sidecar or burn+sidecar
@@ -76,6 +83,7 @@ CAPTION_MODES = ("sidecar", "burn", "burn+sidecar")
 HIGHLIGHT_MODES = ("karaoke", "marker", "marker_current")
 AUDIO_MIN_GAIN_DB = -24.0
 AUDIO_MAX_GAIN_DB = 48.0
+LETTERBOX_KEYS = ("top_pct", "bottom_pct")
 X264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast",
                 "medium", "slow", "slower", "veryslow", "placebo")
 ENCODE_KEYS = ("width", "height", "fps", "vcodec", "preset", "crf", "gop",
@@ -248,6 +256,14 @@ def derivative_determinant(recipe):
             # the Go struct and operator helper).  Null/absent audio is omitted
             # entirely so v1/v2/v3 canonical JSON and ids stay unchanged.
             audio = {"gain_db": audio.get("gain_db")}
+    letterbox = recipe.get("letterbox")
+    if letterbox is not None:
+        if isinstance(letterbox, dict):
+            # Only the two contract fields enter the determinant; absent/null
+            # means the plain full frame and is omitted entirely, so existing
+            # recipes keep their canonical JSON and ids.
+            letterbox = {"top_pct": letterbox.get("top_pct"),
+                         "bottom_pct": letterbox.get("bottom_pct")}
     determinant = {
         "set_id": recipe.get("set_id"),
         "treatment_id": recipe.get("treatment_id"),
@@ -265,6 +281,8 @@ def derivative_determinant(recipe):
     }
     if audio is not None:
         determinant["audio"] = audio
+    if letterbox is not None:
+        determinant["letterbox"] = letterbox
     return determinant
 
 
@@ -415,6 +433,54 @@ def _validate_audio(audio, render_video):
     return {"gain_db": gain}
 
 
+def _letterbox_pixels(letterbox, height):
+    """(top_px, bottom_px) for a validated letterbox object at *height*.
+
+    Rounds half up (floor(v + 0.5)), the rule every implementation uses, so the
+    same recipe gives the same rows here, in coreback and in Martha.
+    """
+    top = int(math.floor(height * float(letterbox["top_pct"]) / 100.0 + 0.5 + 1e-9))
+    bottom = int(math.floor(height * float(letterbox["bottom_pct"]) / 100.0 + 0.5 + 1e-9))
+    return top, bottom
+
+
+def _validate_letterbox(letterbox, render_video, encode):
+    """Validate the optional top-level letterbox object.
+
+    ``{"top_pct": number, "bottom_pct": number}`` removes that percentage of
+    the encoded frame height from the top and bottom and fills those rows with
+    opaque black: the middle band keeps the full width and its pixel positions
+    (no scaling).  Absent or null means the full frame and is omitted from the
+    determinant.  Extra keys are ignored and only the two contract fields enter
+    the canonical JSON, matching the Go struct and the operator helper.  A
+    letterboxed frame only exists for a rendered video, so a non-null object on
+    a caption-only recipe is refused.  The bars must round to an even number of
+    rows (yuv420p chroma alignment) and must leave a positive content band.
+    """
+    if letterbox is None:
+        return None
+    _require(render_video,
+             "letterbox: render_video:false has no rendered video frame, so letterbox is invalid")
+    _require(isinstance(letterbox, dict), "letterbox: must be an object or null")
+    values = {}
+    for key in LETTERBOX_KEYS:
+        _require(key in letterbox, "letterbox.%s: required" % key)
+        value = _number(letterbox[key], "letterbox.%s" % key)
+        _require(0 <= value < 100, "letterbox.%s: must be >= 0 and < 100" % key)
+        values[key] = value
+    total = values["top_pct"] + values["bottom_pct"]
+    _require(total < 100, "letterbox: top_pct + bottom_pct must be below 100")
+    _require(total > 0, "letterbox: top_pct + bottom_pct must be positive")
+    height = encode["height"]
+    top_px, bottom_px = _letterbox_pixels(values, height)
+    _require(top_px + bottom_px > 0,
+             "letterbox: top_pct/bottom_pct cover 0 rows at encode.height %d" % height)
+    _require(top_px % 2 == 0 and bottom_px % 2 == 0,
+             "letterbox: top/bottom bars must be an even number of rows for yuv420p "
+             "(got %d and %d at encode.height %d)" % (top_px, bottom_px, height))
+    return dict(values)
+
+
 def validate_recipe(recipe):
     """Validate a requested coreback.derivative/v1 recipe.
 
@@ -507,6 +573,7 @@ def validate_recipe(recipe):
                  "encode: must be null when render_video is false")
     captions = _validate_captions(recipe["captions"], render_video)
     audio = _validate_audio(recipe.get("audio"), render_video)
+    letterbox = _validate_letterbox(recipe.get("letterbox"), render_video, encode)
 
     target = round(sum(item["out_s"] - item["in_s"] for item in ranges), 6)
     _require(target > 0, "edit.ranges: total duration must be positive")
@@ -530,6 +597,9 @@ def validate_recipe(recipe):
         "style": captions["style"] if captions else None,
         "highlight": captions.get("highlight") if captions else None,
         "audio": audio,
+        "letterbox": letterbox,
+        "letterbox_px": (_letterbox_pixels(letterbox, encode["height"])
+                         if letterbox is not None else None),
         "offset_s": captions["offset_s"] if captions else 0.0,
         "sidecar": bool(captions and captions["mode"] in ("sidecar", "burn+sidecar")),
         "burn": bool(captions and captions["mode"] in ("burn", "burn+sidecar")),
@@ -558,6 +628,9 @@ def build_comment(ctx):
                   ctx["source_sha256"], ranges, ctx["mode"] or "off"))
     if ctx.get("audio"):
         comment += "; audio gain %+.2f dB" % ctx["audio"]["gain_db"]
+    if ctx.get("letterbox"):
+        comment += "; letterbox top %s%% bottom %s%%" % (
+            _num(ctx["letterbox"]["top_pct"]), _num(ctx["letterbox"]["bottom_pct"]))
     return comment
 
 
@@ -772,6 +845,14 @@ def build_filter(ctx):
         "scale=%d:%d:flags=lanczos" % (enc["width"], enc["height"]),
         "setsar=1",
     ]
+    if ctx.get("letterbox"):
+        # Remove the top/bottom rows and fill them with opaque black bars: the
+        # middle band keeps the full output width and its pixel positions (no
+        # scaling).  Captions are burned afterwards on the full final frame.
+        top_px, bottom_px = ctx["letterbox_px"]
+        content_h = enc["height"] - top_px - bottom_px
+        video_chain.append("crop=%d:%d:0:%d" % (enc["width"], content_h, top_px))
+        video_chain.append("pad=%d:%d:0:%d:black" % (enc["width"], enc["height"], top_px))
     if ctx["burn"]:
         # fonts/ beside this script are copied into out_dir/fonts so the
         # render never depends on a system-installed Roboto Medium.  The filter
@@ -1154,6 +1235,62 @@ def _measure_audio_levels(ffmpeg, path):
         return None
 
 
+def _measure_letterbox_bars(ffmpeg, path, ctx):
+    """Decode one mid-video frame as greyscale and measure the letterbox bars.
+
+    Returns ``{"at_s", "top_bar_max", "top_bar_mean", "top_bar_bright",
+    "bottom_bar_max", "bottom_bar_mean", "bottom_bar_bright",
+    "content_max"}`` or None.  ``*_bright`` counts pixels above 40 (0-255):
+    the bars are opaque black, so only codec ringing at the content boundary
+    can produce a handful of them.  ``content_max`` proves the middle band is
+    not black (the picture is still there).
+    """
+    if not ffmpeg or not os.path.isfile(path):
+        return None
+    width = ctx["encode"]["width"]
+    height = ctx["encode"]["height"]
+    top_px, bottom_px = ctx["letterbox_px"]
+    at_s = round(ctx["target_duration_s"] / 2.0, 3)
+    cmd = [ffmpeg, "-v", "error", "-ss", "%.3f" % at_s, "-i", path,
+           "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or len(proc.stdout) != width * height:
+        return None
+    raw = proc.stdout
+
+    def band_stats(start_row, end_row):
+        data = raw[start_row * width:end_row * width]
+        if not data:
+            return {"max": 0, "mean": 0.0, "bright": 0}
+        return {"max": max(data),
+                "mean": round(sum(data) / float(len(data)), 2),
+                "bright": sum(1 for value in data if value > 40)}
+
+    top = band_stats(0, top_px)
+    bottom = band_stats(height - bottom_px, height)
+    content = raw[top_px * width:(height - bottom_px) * width]
+    return {
+        "at_s": at_s,
+        "top_bar_max": top["max"], "top_bar_mean": top["mean"],
+        "top_bar_bright": top["bright"],
+        "bottom_bar_max": bottom["max"], "bottom_bar_mean": bottom["mean"],
+        "bottom_bar_bright": bottom["bright"],
+        "content_max": max(content) if content else 0,
+    }
+
+
+def _letterbox_bars_black(bars, top_px, bottom_px):
+    """True when both letterbox bands decode as opaque black."""
+    top_ok = top_px == 0 or (bars["top_bar_mean"] <= 8.0
+                             and bars["top_bar_bright"] <= 40)
+    bottom_ok = bottom_px == 0 or (bars["bottom_bar_mean"] <= 8.0
+                                   and bars["bottom_bar_bright"] <= 40)
+    return bool(top_ok and bottom_ok)
+
+
 def collect_verification(ctx, prep, out_dir, ffprobe, version, old_result=None,
                          verify_only=False, ffmpeg=None):
     """Verify all expected outputs; returns (verification, outputs, all_ok)."""
@@ -1179,6 +1316,26 @@ def collect_verification(ctx, prep, out_dir, ffprobe, version, old_result=None,
                 checks["audio_gain_measured"] = False
                 checks["audio_no_clipping"] = False
             verification["audio"] = audio_info
+        if ctx.get("letterbox"):
+            top_px, bottom_px = ctx["letterbox_px"]
+            bars = _measure_letterbox_bars(
+                ffmpeg, os.path.join(out_dir, "video.mp4"), ctx)
+            letterbox_info = {
+                "top_pct": ctx["letterbox"]["top_pct"],
+                "bottom_pct": ctx["letterbox"]["bottom_pct"],
+                "top_px": top_px,
+                "bottom_px": bottom_px,
+                "content_rows": [top_px, ctx["encode"]["height"] - bottom_px - 1],
+            }
+            if bars is not None:
+                letterbox_info.update(bars)
+                checks["letterbox_bars_black"] = _letterbox_bars_black(
+                    bars, top_px, bottom_px)
+                checks["letterbox_content_visible"] = bars["content_max"] >= 64
+            else:
+                checks["letterbox_bars_black"] = False
+                checks["letterbox_content_visible"] = False
+            verification["letterbox"] = letterbox_info
     if ctx["captions"] is not None:
         verification["cue_count"] = len(prep["cues"])
     if ctx["sidecar"]:
@@ -1277,6 +1434,13 @@ def _command_log_text(ctx, version, command, out_dir, source_input,
     if ctx.get("audio"):
         lines.append("audio gain %+.2f dB (linear volume before AAC)"
                      % ctx["audio"]["gain_db"])
+    if ctx.get("letterbox"):
+        top_px, bottom_px = ctx["letterbox_px"]
+        lines.append("letterbox top %s%% bottom %s%% (%d + %d black rows; content rows %d-%d of %d)"
+                     % (_num(ctx["letterbox"]["top_pct"]),
+                        _num(ctx["letterbox"]["bottom_pct"]), top_px, bottom_px,
+                        top_px, ctx["encode"]["height"] - bottom_px - 1,
+                        ctx["encode"]["height"]))
     lines.append("cwd: %s" % out_dir)
     lines.append("")
     lines.append("## video")
@@ -1487,6 +1651,13 @@ def print_dry_run(ctx, prep, ffmpeg, out_dir):
         print("captions: off")
     if ctx.get("audio"):
         print("audio gain: %+.2f dB (linear gain before AAC)" % ctx["audio"]["gain_db"])
+    if ctx.get("letterbox"):
+        top_px, bottom_px = ctx["letterbox_px"]
+        print("letterbox: top %s%% bottom %s%% (%d + %d black rows of %d; content rows %d-%d)"
+              % (_num(ctx["letterbox"]["top_pct"]),
+                 _num(ctx["letterbox"]["bottom_pct"]), top_px, bottom_px,
+                 ctx["encode"]["height"], top_px,
+                 ctx["encode"]["height"] - bottom_px - 1))
     if ctx["render_video"]:
         command = build_command(ffmpeg, source["path"],
                                 os.path.join(out_dir, "video.mp4"), ctx)
