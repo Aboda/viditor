@@ -61,6 +61,11 @@ Generated/git-ignored: `*.edition.osp|edl|mp4|chapters.*`, `*_assets/`,
   `ass=captions.ass:fontsdir=fonts`. Never rely on Roboto being installed on
   the machine. After the render, check duration, frame count, dimensions, fps,
   audio, BT.709/tv tags, faststart and cue bounds; `all_ok` requires all checks.
+  **Frame expectation is the picture span, not the container:** use
+  `min(timeline.end_s, source video-stream duration)` — a container/audio can
+  outlast the video stream (e.g. 613.717 s container vs 613.671 s video at
+  30 fps → 18,410 frames, not `round(end_s*30)=18,412`); audio still spans
+  `end_s`, and the ±1 frame tolerance is unchanged (fix 2026-12-24).
   Pre-flight validation refusals write nothing; render/verification failures
   write a failed result.json and exit nonzero.
 - **V3 highlight is picture-only styling.** `shorts_portrait_v3` is v2 geometry

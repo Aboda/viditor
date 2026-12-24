@@ -605,5 +605,34 @@ class TreatVFRTests(unittest.TestCase):
         self.assertLess(max(br[0], br[1]), 90)
 
 
+class FrameExpectationTests(unittest.TestCase):
+    """A container can outlast its video stream (audio is longer); the frame
+    expectation must follow the picture span, not the container end."""
+
+    def test_expected_frames_use_video_stream_duration(self):
+        if not (FFMPEG and FFPROBE):
+            self.skipTest("ffmpeg/ffprobe not available")
+        with tempfile.TemporaryDirectory(prefix="viditor-frame-") as tmp:
+            path = os.path.join(tmp, "short-picture-long-audio.mp4")
+            ffmpeg([
+                "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=30:duration=2.0",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.5",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", path,
+            ])
+            probe = treat.probe(FFPROBE, path)
+            vstream = treat._stream(probe, "video")
+            stream_duration = float(vstream["duration"])
+            end_s = round(float(probe["format"]["duration"]), 3)
+            self.assertGreater(end_s, stream_duration + 0.3)
+            ctx = {"end_s": end_s, "video_stream_duration": stream_duration}
+            encode = {"width": 360, "height": 640, "fps": 30, "profile": "high"}
+            v = treat.verify_video(FFPROBE, path, encode, ctx)
+            self.assertEqual(v["frame_count"], int(round(stream_duration * 30)))
+            self.assertEqual(v["expected_frames"], v["frame_count"])
+            self.assertTrue(v["checks"]["frame_count_matches"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

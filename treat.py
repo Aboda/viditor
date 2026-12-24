@@ -276,6 +276,15 @@ def _media_duration(probe_doc, stream):
     return 0.0
 
 
+def _stream_duration(stream):
+    """The stream's own duration only (never the container's)."""
+    try:
+        duration = float((stream or {}).get("duration"))
+    except (TypeError, ValueError):
+        return 0.0
+    return duration if math.isfinite(duration) and duration > 0 else 0.0
+
+
 def _fraction(text):
     try:
         num, den = str(text).split("/", 1)
@@ -530,6 +539,7 @@ def validate_recipe(recipe, sources, looks_dir, sync_path, ffprobe):
     vstream = _stream(video_probe, "video")
     _require(vstream is not None, "video source has no video stream")
     video_duration = _media_duration(video_probe, vstream)
+    video_stream_duration = _stream_duration(vstream)
     _require(abs(video_duration - end_s) <= 0.25,
              "video duration %.3f s does not match timeline.end_s %.3f s"
              % (video_duration, end_s))
@@ -556,6 +566,7 @@ def validate_recipe(recipe, sources, looks_dir, sync_path, ffprobe):
         "start_s": start_s,
         "end_s": end_s,
         "video_duration": video_duration,
+        "video_stream_duration": video_stream_duration,
         "audio_duration": audio_duration,
         "overlap": overlap,
         "sync_evidence": sync_evidence,
@@ -897,7 +908,16 @@ def verify_video(ffprobe, path, encode, ctx):
     frame_count = int(vstream.get("nb_frames") or 0)
     if frame_count <= 0:
         frame_count = _count_frames(ffprobe, path)
-    expected_frames = int(round(ctx["end_s"] * fps))
+    # The container may outlast the picture when its audio (or another stream)
+    # is longer: e.g. a phone clip whose container is 613.717 s while its video
+    # stream ends at 613.671 s.  `fps=<fps>` can only emit frames for the
+    # picture span, so the expectation follows min(end_s, video stream
+    # duration); the +/-1 tolerance below stays unchanged.  Without a usable
+    # stream duration (e.g. Matroska without a DURATION tag) this is end_s.
+    picture_end = ctx["end_s"]
+    if ctx.get("video_stream_duration"):
+        picture_end = min(picture_end, ctx["video_stream_duration"])
+    expected_frames = int(round(picture_end * fps))
     checks.update({
         "video_stream": True,
         "resolution": vstream.get("width") == encode["width"]

@@ -209,6 +209,16 @@ hashes/sizes, frame count, audio residual lag/correlation (measured in an early
 and a late window), the exact ffmpeg command and tool versions, and the input /
 LUT hashes.
 
+Frame-count verification follows the **picture span**:
+`min(timeline.end_s, source video-stream duration)`. A container or its audio
+can outlast the video stream (the 2026-12-24 request `cedef…` has a 613.717 s
+container/audio and a 613.671 s video stream, so `fps=30` emits 18,410 frames,
+not `round(613.717*30)=18,412`); the audio and timeline still run to
+`timeline.end_s`. The ±1 frame tolerance is unchanged. On 2026-12-24 the first
+encode produced the correct 18,410 frames and only the old expectation failed;
+`--verify-only` re-generated `result.json` from the same output bytes after the
+fix, with all 35 checks true.
+
 The look registry lives in `looks/<id>/v<version>/` (`spec.json` + the exact
 `.cube`; the LUT SHA-256 is pinned by the spec and the recipe). `crisp_cool@1`
 is the look selected from the 2026-12-18 colour test
